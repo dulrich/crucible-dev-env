@@ -284,7 +284,7 @@ input-device "1532:0207" {
 - Keys are Linux evdev `KEY_*` names (letters, digits, `KEY_F1`–`KEY_F24`, modifiers, navigation, editing keys, punctuation, keypad, a few media keys).
 - `map "<SRC>" "<DST>"` rewrites the key: xkb, modifiers, chords and clients all see `<DST>`. `map "<SRC>" action="<action>"` runs the action (the `binds` action grammar; `none` is invalid) on press and swallows the key. An action string that does not compile keeps the previous `input-device` set as a whole (logged); every other setting still applies.
 - A key with no `map` is swallowed: a configured device never sends its native codes.
-- `layer "<KEY>" { map … }` (zero or one per device): while that key is held (on any node of the device) its entries override the base table; the layer key itself is swallowed. A release always replays its press's outcome, across a layer change or a reload.
+- `layer "<KEY>" { map … }` (zero or one per device): while that key is held (on any node of the device) its entries override the base table; the layer key itself is swallowed. A `map` whose source is the layer key (in the base table or inside the layer) could never fire, so it is a located config error that rejects the file. A release always replays its press's outcome, across a layer change or a reload.
 - Remapping happens **before** chord resolution, so a configured device's native keys cannot form chords (the hard-wired VT switch included); only the rewritten keys can. The greeter ignores `input-device`; the lock screen and snip mode apply it.
 - With the starting mapping, alt thumb + pad 01–10 is `Super+<digit>`, which switches to slot `<n>` only when that slot is pinned (`pin-slot`).
 

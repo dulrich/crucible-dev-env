@@ -507,11 +507,17 @@ impl FromStr for Action {
             "reorder-workspace" => unary(Self::ReorderWorkspace(delta(words.get(1))?)),
             "move-window-to-workspace" => unary(Self::MoveWindowToWorkspace(delta(words.get(1))?)),
             "move-workspace-to-output" => {
-                let step = match words.get(1).map(|w| w.to_ascii_lowercase()) {
-                    Some(word) if DIRECTIONS.iter().any(|(_, name)| *name == word) => {
-                        OutputStep::Dir(direction(words.get(1))?)
-                    }
-                    _ => OutputStep::Delta(delta(words.get(1))?),
+                // One look at the word: a direction name, else a signed delta.
+                let named = words.get(1).and_then(|w| {
+                    let w = w.to_ascii_lowercase();
+                    DIRECTIONS
+                        .iter()
+                        .find(|(_, name)| *name == w)
+                        .map(|(dir, _)| *dir)
+                });
+                let step = match named {
+                    Some(dir) => OutputStep::Dir(dir),
+                    None => OutputStep::Delta(delta(words.get(1))?),
                 };
                 unary(Self::MoveWorkspaceToOutput(step))
             }

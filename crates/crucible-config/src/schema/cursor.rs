@@ -2,14 +2,14 @@
 
 use crate::error::ConfigError;
 use crate::model::CursorConfig;
-use crate::reader::NodeReader;
+use crate::reader::{ChildRules, NodeReader};
 
 /// Largest accepted cursor size, in logical pixels.
 const MAX_SIZE: u32 = 256;
 
 pub(super) fn parse_cursor(node: NodeReader<'_>) -> Result<CursorConfig, ConfigError> {
     let mut out = CursorConfig::default();
-    for child in node.children_strict(&[], &[])? {
+    for child in node.children(ChildRules::strict(&[], &[]))? {
         let child = child?;
         match child.name() {
             "theme" => {

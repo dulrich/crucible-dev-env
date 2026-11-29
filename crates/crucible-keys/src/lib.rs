@@ -25,6 +25,4 @@ pub mod remap;
 pub use action::{Action, ActionParseError, Area, NightLightArg, OutputStep, terminal_command};
 pub use bindings::{BindError, BindTarget, Bindings, Chord};
 pub use chord::{Keysym, Modifiers, resolve};
-pub use remap::{
-    DeviceSpec, RemapError, RemapOutcome, RemapSet, RemapTarget, Remapper, SpecTarget,
-};
+pub use remap::{RemapError, RemapOutcome, RemapSet, RemapTarget, Remapper};

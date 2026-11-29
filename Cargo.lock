@@ -361,6 +361,7 @@ dependencies = [
 name = "crucible-keys"
 version = "0.8.5"
 dependencies = [
+ "crucible-config",
  "crucible-layout",
  "thiserror 2.0.18",
  "xkeysym",

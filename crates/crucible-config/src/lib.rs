@@ -28,7 +28,6 @@ mod theme;
 use std::path::{Path, PathBuf};
 
 pub use error::{ConfigError, Location};
-pub use evdev::{EVDEV_KEYS, evdev_code, evdev_name};
 pub use greeter_profile::{
     DEFAULT_BLANK_AFTER, GreeterProfile, PROFILE_FILE, ProfileBackground, ProfileError,
     parse_profile, write_profile,

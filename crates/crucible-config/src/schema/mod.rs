@@ -20,7 +20,7 @@ use kdl::KdlDocument;
 
 use crate::error::{ConfigError, Location};
 use crate::model::{Config, TerminalConfig};
-use crate::reader::{Children, NodeReader, locate};
+use crate::reader::{ChildProps, ChildRules, Children, NodeReader, locate};
 
 /// Parses config text (KDL v2). Pure.
 ///
@@ -45,7 +45,7 @@ pub fn parse(text: &str) -> Result<Config, ConfigError> {
         text,
         doc.nodes(),
         &["output", "autostart", "input-device"],
-        None,
+        ChildProps::Any,
     ) {
         let node = node?;
         match node.name() {
@@ -140,7 +140,7 @@ fn parse_terminal(node: NodeReader<'_>, out: &mut TerminalConfig) -> Result<(), 
 
 fn parse_binds(node: NodeReader<'_>) -> Result<Vec<(String, String)>, ConfigError> {
     let mut binds = Vec::new();
-    for child in node.children(&["bind"])? {
+    for child in node.children(ChildRules::loose(&["bind"]))? {
         let child = child?;
         if child.name() != "bind" {
             return Err(child.unknown_node("binds"));

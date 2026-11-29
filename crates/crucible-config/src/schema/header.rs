@@ -4,11 +4,11 @@ use crate::error::ConfigError;
 use crate::model::{
     HEADER_DIVIDER_INSET_MAX, HEADER_DIVIDER_MAX, HEADER_SIZE_MAX, HEADER_SIZE_MIN, HeaderConfig,
 };
-use crate::reader::NodeReader;
+use crate::reader::{ChildRules, NodeReader};
 
 pub(super) fn parse_header(node: NodeReader<'_>) -> Result<HeaderConfig, ConfigError> {
     let mut out = HeaderConfig::default();
-    for child in node.children_strict(&[], &["divider"])? {
+    for child in node.children(ChildRules::strict(&[], &["divider"]))? {
         let child = child?;
         match child.name() {
             "mode" => out.mode = child.enum_arg("a mode string")?,

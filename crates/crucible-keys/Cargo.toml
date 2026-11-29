@@ -11,6 +11,7 @@ description = "Super-leader keybinding engine for Crucible Dev Env"
 workspace = true
 
 [dependencies]
+crucible-config = { path = "../crucible-config" }
 crucible-layout = { path = "../crucible-layout" }
 xkeysym.workspace = true
 thiserror.workspace = true

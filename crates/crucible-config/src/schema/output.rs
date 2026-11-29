@@ -5,13 +5,13 @@ use crate::model::{
     OUTPUT_POSITION_MAX, OUTPUT_POSITION_MIN, OUTPUT_SCALE_MAX, OUTPUT_SCALE_MIN,
     OUTPUT_SCALE_STEPS, OutputConfig,
 };
-use crate::reader::NodeReader;
+use crate::reader::{ChildRules, NodeReader};
 
 pub(super) fn parse_output(node: NodeReader<'_>) -> Result<(String, OutputConfig), ConfigError> {
     node.no_properties()?;
     let name = node.nonempty_string_arg("a connector name string", "connector name")?;
     let mut out = OutputConfig::default();
-    for child in node.children_keeping_args(&[])? {
+    for child in node.children(ChildRules::strict(&[], &[]).keeping_args())? {
         let child = child?;
         match child.name() {
             "scale" => {

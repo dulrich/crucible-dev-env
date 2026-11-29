@@ -11,7 +11,7 @@ fn once_only_children_raise_duplicate_at_the_second_child() {
     let text = "block {\n    a 1\n    b 2\n    a 3\n}\n";
     let doc = doc(text);
     let block = NodeReader::new(text, &doc.nodes()[0]);
-    let mut it = block.children(&[]).unwrap();
+    let mut it = block.children(ChildRules::loose(&[])).unwrap();
     assert_eq!(it.next().unwrap().unwrap().name(), "a");
     assert_eq!(it.next().unwrap().unwrap().name(), "b");
     match it.next().unwrap() {
@@ -29,7 +29,7 @@ fn repeatable_children_may_repeat() {
     let doc = doc(text);
     let block = NodeReader::new(text, &doc.nodes()[0]);
     let names: Vec<_> = block
-        .children(&["root"])
+        .children(ChildRules::loose(&["root"]))
         .unwrap()
         .map(|c| c.unwrap().name())
         .collect();
@@ -57,12 +57,12 @@ fn block_node_itself_takes_no_arguments_or_properties() {
     let text = "block 1 {\n}\nother k=1 {\n}\n";
     let doc = doc(text);
     let err = NodeReader::new(text, &doc.nodes()[0])
-        .children(&[])
+        .children(ChildRules::loose(&[]))
         .err()
         .unwrap();
     assert!(matches!(err, ConfigError::UnexpectedArgument { .. }));
     let err = NodeReader::new(text, &doc.nodes()[1])
-        .children(&[])
+        .children(ChildRules::loose(&[]))
         .err()
         .unwrap();
     assert!(matches!(err, ConfigError::UnknownProperty { .. }));
@@ -158,16 +158,40 @@ fn nonempty_string_arg_rejects_blank_with_the_what() {
 }
 
 #[test]
-fn children_strict_rejects_child_properties_except_exempt() {
+fn strict_children_reject_child_properties_except_exempt() {
     let text = "block {\n    a k=1\n    d k=1\n}\n";
     let d = doc(text);
     let block = NodeReader::new(text, &d.nodes()[0]);
-    let mut it = block.children_strict(&[], &["d"]).unwrap();
+    let mut it = block.children(ChildRules::strict(&[], &["d"])).unwrap();
     assert!(matches!(
         it.next().unwrap(),
         Err(ConfigError::UnknownProperty { .. })
     ));
-    let mut it = block.children_strict(&[], &["a", "d"]).unwrap();
+    let mut it = block
+        .children(ChildRules::strict(&[], &["a", "d"]))
+        .unwrap();
     assert_eq!(it.next().unwrap().unwrap().name(), "a");
     assert_eq!(it.next().unwrap().unwrap().name(), "d");
+}
+
+#[test]
+fn block_args_rule_keeps_or_rejects_the_block_arguments() {
+    let text = "block \"x\" {\n    a k=1\n}\n";
+    let d = doc(text);
+    let block = NodeReader::new(text, &d.nodes()[0]);
+    assert!(matches!(
+        block.children(ChildRules::loose(&[])),
+        Err(ConfigError::UnexpectedArgument { .. })
+    ));
+    let mut it = block
+        .children(ChildRules::loose(&[]).keeping_args())
+        .unwrap();
+    assert_eq!(it.next().unwrap().unwrap().name(), "a");
+    let mut it = block
+        .children(ChildRules::strict(&[], &[]).keeping_args())
+        .unwrap();
+    assert!(matches!(
+        it.next().unwrap(),
+        Err(ConfigError::UnknownProperty { .. })
+    ));
 }

@@ -5,7 +5,7 @@ use crate::model::{
     NIGHT_LIGHT_DEFAULT_KELVIN, NIGHT_LIGHT_IDENTITY_KELVIN, NIGHT_LIGHT_MIN_KELVIN,
     NightLightConfig,
 };
-use crate::reader::NodeReader;
+use crate::reader::{ChildRules, NodeReader};
 
 const KELVIN_RANGE: std::ops::RangeInclusive<u32> =
     NIGHT_LIGHT_MIN_KELVIN..=NIGHT_LIGHT_IDENTITY_KELVIN;
@@ -43,7 +43,7 @@ pub(super) fn parse_night_light(node: NodeReader<'_>) -> Result<NightLightConfig
     let mut day = None;
     let mut fade = DEFAULT_FADE_MINUTES;
     let (mut start, mut end) = (None, None);
-    for child in node.children_strict(&[], &[])? {
+    for child in node.children(ChildRules::strict(&[], &[]))? {
         let child = child?;
         match child.name() {
             "temperature" => temperature = child.u32_arg_in(KELVIN_RANGE)?,

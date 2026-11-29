@@ -358,60 +358,75 @@ impl<'a> NodeReader<'a> {
 
     // ---- children -----------------------------------------------------------------------
 
-    /// Iterates the children of a block node, rejecting properties and arguments on the block
-    /// itself. A child whose name is not in `repeatable` may appear once; a second occurrence is
-    /// [`ConfigError::Duplicate`] at that second child, raised before the caller sees it. Children
-    /// may carry properties (the caller validates them).
-    pub(crate) fn children(
-        &self,
-        repeatable: &'static [&'static str],
-    ) -> Result<Children<'a>, ConfigError> {
-        self.no_properties()?;
-        self.no_args()?;
-        Ok(self.children_unchecked(repeatable, None))
-    }
-
-    /// Like [`NodeReader::children`] but every child must be property-free except those named in
-    /// `exempt` (`None` of them: pass `&[]`); a property elsewhere is an `UnknownProperty`
+    /// Iterates the children of a block node under `rules`. The block itself must be
+    /// property-free, and argument-free unless `rules.block_args` leaves its arguments to the
+    /// caller. A child whose name is not in `rules.repeatable` may appear once; a second
+    /// occurrence is [`ConfigError::Duplicate`] at that second child, and under
+    /// [`ChildProps::Strict`] a property on a non-exempt child is an `UnknownProperty`, both
     /// raised before the caller sees the child.
-    pub(crate) fn children_strict(
-        &self,
-        repeatable: &'static [&'static str],
-        exempt: &'static [&'static str],
-    ) -> Result<Children<'a>, ConfigError> {
+    pub(crate) fn children(&self, rules: ChildRules) -> Result<Children<'a>, ConfigError> {
         self.no_properties()?;
-        self.no_args()?;
-        Ok(self.children_unchecked(repeatable, Some(exempt)))
-    }
-
-    /// Like [`NodeReader::children_strict`] but leaves the block node's own arguments to the
-    /// caller (`output "DP-1" { … }`, whose one argument the caller reads first).
-    pub(crate) fn children_keeping_args(
-        &self,
-        repeatable: &'static [&'static str],
-    ) -> Result<Children<'a>, ConfigError> {
-        self.no_properties()?;
-        Ok(self.children_unchecked(repeatable, Some(&[])))
-    }
-
-    /// Like [`NodeReader::children_keeping_args`] but children named in `exempt` may carry
-    /// properties (`input-device`'s `map … action="…"`).
-    pub(crate) fn children_keeping_args_exempt(
-        &self,
-        repeatable: &'static [&'static str],
-        exempt: &'static [&'static str],
-    ) -> Result<Children<'a>, ConfigError> {
-        self.no_properties()?;
-        Ok(self.children_unchecked(repeatable, Some(exempt)))
-    }
-
-    fn children_unchecked(
-        &self,
-        repeatable: &'static [&'static str],
-        strict: Option<&'static [&'static str]>,
-    ) -> Children<'a> {
+        if !rules.block_args {
+            self.no_args()?;
+        }
         let nodes = self.node.children().map_or(&[][..], KdlDocument::nodes);
-        Children::new(self.text, nodes, repeatable, strict)
+        Ok(Children::new(
+            self.text,
+            nodes,
+            rules.repeatable,
+            rules.child_props,
+        ))
+    }
+}
+
+/// Whether the children of a block may carry properties.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ChildProps {
+    /// Any child may carry properties (the caller validates them).
+    Any,
+    /// Only the children named here may carry properties (`&[]`: none).
+    Strict(&'static [&'static str]),
+}
+
+/// The rules [`NodeReader::children`] applies to a block and its children.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ChildRules {
+    /// Child names that may repeat; every other name may appear once.
+    pub(crate) repeatable: &'static [&'static str],
+    /// Whether the block node keeps its own arguments for the caller (`output "DP-1" { … }`).
+    pub(crate) block_args: bool,
+    /// Which children may carry properties.
+    pub(crate) child_props: ChildProps,
+}
+
+impl ChildRules {
+    /// An argument-free block whose children may carry any property.
+    pub(crate) const fn loose(repeatable: &'static [&'static str]) -> Self {
+        Self {
+            repeatable,
+            block_args: false,
+            child_props: ChildProps::Any,
+        }
+    }
+
+    /// An argument-free block whose children are property-free except those named in `exempt`.
+    pub(crate) const fn strict(
+        repeatable: &'static [&'static str],
+        exempt: &'static [&'static str],
+    ) -> Self {
+        Self {
+            repeatable,
+            block_args: false,
+            child_props: ChildProps::Strict(exempt),
+        }
+    }
+
+    /// The same rules, leaving the block node's own arguments to the caller.
+    pub(crate) const fn keeping_args(self) -> Self {
+        Self {
+            block_args: true,
+            ..self
+        }
     }
 }
 
@@ -420,23 +435,23 @@ pub(crate) struct Children<'a> {
     text: &'a str,
     nodes: std::slice::Iter<'a, KdlNode>,
     repeatable: &'static [&'static str],
-    strict: Option<&'static [&'static str]>,
+    child_props: ChildProps,
     seen: Vec<&'a str>,
 }
 
 impl<'a> Children<'a> {
-    /// `strict` is `Some(exempt)` to reject properties on every child not named in `exempt`.
+    /// `child_props` decides which children may carry properties.
     pub(crate) fn new(
         text: &'a str,
         nodes: &'a [KdlNode],
         repeatable: &'static [&'static str],
-        strict: Option<&'static [&'static str]>,
+        child_props: ChildProps,
     ) -> Self {
         Self {
             text,
             nodes: nodes.iter(),
             repeatable,
-            strict,
+            child_props,
             seen: Vec::new(),
         }
     }
@@ -457,7 +472,7 @@ impl<'a> Iterator for Children<'a> {
             }
             self.seen.push(name);
         }
-        if let Some(exempt) = self.strict
+        if let ChildProps::Strict(exempt) = self.child_props
             && !exempt.contains(&name)
             && let Err(err) = reader.no_properties()
         {

@@ -3,7 +3,7 @@
 
 use crate::error::ConfigError;
 use crate::model::Rgb;
-use crate::reader::NodeReader;
+use crate::reader::{ChildRules, NodeReader};
 use crate::surface::{
     GreeterConfig, LockBackground, LockConfig, SurfaceAccent, SurfaceBackground, SurfaceStyle,
 };
@@ -69,7 +69,7 @@ fn parse_lock_background(child: &NodeReader<'_>) -> Result<LockBackground, Confi
 
 pub(super) fn parse_lock(node: NodeReader<'_>) -> Result<LockConfig, ConfigError> {
     let mut out = LockConfig::default();
-    for child in node.children_strict(&[], &["background"])? {
+    for child in node.children(ChildRules::strict(&[], &["background"]))? {
         let child = child?;
         match child.name() {
             "style" => out.style = parse_style(&child)?,
@@ -83,7 +83,7 @@ pub(super) fn parse_lock(node: NodeReader<'_>) -> Result<LockConfig, ConfigError
 
 pub(super) fn parse_greeter(node: NodeReader<'_>) -> Result<GreeterConfig, ConfigError> {
     let mut out = GreeterConfig::default();
-    for child in node.children_strict(&[], &[])? {
+    for child in node.children(ChildRules::strict(&[], &[]))? {
         let child = child?;
         match child.name() {
             "style" => out.style = parse_style(&child)?,

@@ -3,7 +3,7 @@
 use crate::error::ConfigError;
 use crate::evdev::evdev_code;
 use crate::model::{InputDeviceConfig, InputDeviceLayer, KeyMapEntry, KeyMapTarget};
-use crate::reader::NodeReader;
+use crate::reader::{ChildRules, NodeReader};
 
 /// Parses `"1532:0207"` (hex, case-insensitive) into `(vendor, product)`.
 fn parse_usb_id(s: &str) -> Option<(u16, u16)> {
@@ -30,27 +30,62 @@ pub(super) fn parse_input_device(node: NodeReader<'_>) -> Result<InputDeviceConf
         maps: Vec::new(),
         layer: None,
     };
-    for child in node.children_keeping_args_exempt(&["map"], &["map"])? {
+    // Base maps with their nodes, checked against the layer key once the block is read (the
+    // layer may come after them).
+    let mut base_nodes = Vec::new();
+    let mut layer_name = "";
+    for child in node.children(ChildRules::strict(&["map"], &["map"]).keeping_args())? {
         let child = child?;
         match child.name() {
-            "map" => push_map(&mut out.maps, child)?,
+            "map" => {
+                let source = push_map(&mut out.maps, child)?;
+                base_nodes.push((source, child));
+            }
             "layer" => {
                 let name = child.string_arg("a key name")?;
                 let key = key_code(&child, name)?;
                 let mut maps = Vec::new();
-                for inner in child.children_keeping_args_exempt(&["map"], &["map"])? {
+                for inner in
+                    child.children(ChildRules::strict(&["map"], &["map"]).keeping_args())?
+                {
                     let inner = inner?;
                     match inner.name() {
-                        "map" => push_map(&mut maps, inner)?,
+                        "map" => {
+                            let source = push_map(&mut maps, inner)?;
+                            reject_layer_key_map(source, key, name, &inner)?;
+                        }
                         _ => return Err(inner.unknown_node("layer")),
                     }
                 }
                 out.layer = Some(InputDeviceLayer { key, maps });
+                layer_name = name;
             }
             _ => return Err(child.unknown_node("input-device")),
         }
     }
+    if let Some(layer) = &out.layer {
+        for (source, map) in &base_nodes {
+            reject_layer_key_map(*source, layer.key, layer_name, map)?;
+        }
+    }
     Ok(out)
+}
+
+/// A `map` (`node`) whose `source` is the layer key can never fire: the layer key is swallowed
+/// before any table is looked up.
+fn reject_layer_key_map(
+    source: u16,
+    key: u16,
+    key_name: &str,
+    node: &NodeReader<'_>,
+) -> Result<(), ConfigError> {
+    if source == key {
+        return Err(node.invalid(
+            "source key",
+            format!("`{key_name}` is this device's layer key, so a `map` for it can never fire"),
+        ));
+    }
+    Ok(())
 }
 
 fn key_code(node: &NodeReader<'_>, name: &str) -> Result<u16, ConfigError> {
@@ -63,7 +98,8 @@ fn key_code(node: &NodeReader<'_>, name: &str) -> Result<u16, ConfigError> {
 }
 
 /// `map "<SRC>" "<DST>"` or `map "<SRC>" action="<action>"`; a repeated source is a duplicate.
-fn push_map(maps: &mut Vec<KeyMapEntry>, node: NodeReader<'_>) -> Result<(), ConfigError> {
+/// Returns the source code.
+fn push_map(maps: &mut Vec<KeyMapEntry>, node: NodeReader<'_>) -> Result<u16, ConfigError> {
     node.allow_properties(&["action"])?;
     let action = node.string_prop("action", "an action string")?;
     let (source, target) = if let Some((action, _)) = action {
@@ -85,7 +121,7 @@ fn push_map(maps: &mut Vec<KeyMapEntry>, node: NodeReader<'_>) -> Result<(), Con
         source: source_code,
         target,
     });
-    Ok(())
+    Ok(source_code)
 }
 
 #[cfg(test)]
@@ -119,6 +155,26 @@ mod tests {
         let layer = d.layer.as_ref().unwrap();
         assert_eq!(layer.key, 56);
         assert_eq!(layer.maps.len(), 1);
+    }
+
+    #[test]
+    fn rejects_a_map_for_the_layer_key_at_base_level() {
+        let (err, at) = err_at(
+            "input-device \"1532:0207\" {\n  map \"KEY_A\" \"KEY_1\"\n  map \"KEY_LEFTALT\" \"KEY_2\"\n  layer \"KEY_LEFTALT\" { }\n}\n",
+        );
+        assert!(matches!(err, ConfigError::InvalidValue { .. }), "{err:?}");
+        assert_eq!(at.line, 3);
+        assert!(err.to_string().contains("layer key"), "{err}");
+    }
+
+    #[test]
+    fn rejects_a_map_for_the_layer_key_inside_the_layer() {
+        let (err, at) = err_at(
+            "input-device \"1532:0207\" {\n  layer \"KEY_LEFTALT\" {\n    map \"KEY_1\" \"KEY_2\"\n    map \"KEY_LEFTALT\" action=\"slot 1\"\n  }\n}\n",
+        );
+        assert!(matches!(err, ConfigError::InvalidValue { .. }), "{err:?}");
+        assert_eq!(at.line, 4);
+        assert!(err.to_string().contains("`KEY_LEFTALT`"), "{err}");
     }
 
     #[test]

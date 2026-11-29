@@ -9,13 +9,16 @@
 //!   action target fires on press and is swallowed, an unmapped key is swallowed. The layer key
 //!   itself is swallowed.
 //! - A key from any **other** device forwards its own code.
-//! - The **press ledger**, keyed by `(source id, original code)`, records each press's outcome;
-//!   the release replays it, whatever the layer or table is by then.
+//! - The **press ledger**, keyed per source id and then by original code, records each press's
+//!   outcome; the release replays it, whatever the layer or table is by then. A count of held
+//!   layer keys per device sits beside it.
 //! - The **holder count** per effective code makes the seat see one press/release pair per code
 //!   even when two sources hold it (the pad's `KEY_1` and the main keyboard's `1`): a press
 //!   forwards only on 0→1, a release only on 1→0. Every keyboard event goes through it.
 
 use std::collections::HashMap;
+
+use crucible_config::{InputDeviceConfig, KeyMapEntry, KeyMapTarget};
 
 use crate::action::{Action, ActionParseError};
 
@@ -26,28 +29,6 @@ pub enum RemapTarget {
     Key(u16),
     /// Run this action (on press) and swallow the key.
     Action(Action),
-}
-
-/// An uncompiled device table: codes plus raw action strings (the config's shape).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct DeviceSpec {
-    /// USB vendor id.
-    pub vendor: u16,
-    /// USB product id.
-    pub product: u16,
-    /// Base entries: `(source, target)`.
-    pub maps: Vec<(u16, SpecTarget)>,
-    /// The hold layer: its key and override entries.
-    pub layer: Option<(u16, Vec<(u16, SpecTarget)>)>,
-}
-
-/// An uncompiled target.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SpecTarget {
-    /// A target evdev code.
-    Key(u16),
-    /// A raw action string, compiled with [`Action`]'s parser.
-    Action(String),
 }
 
 /// An action string in a device table that does not parse.
@@ -77,41 +58,55 @@ pub struct RemapSet {
 }
 
 impl RemapSet {
-    /// Compiles `specs`; the first action that does not parse fails the whole set.
+    /// Compiles the config's `input-device` blocks; the first action that does not parse fails
+    /// the whole set.
     ///
     /// # Errors
     /// [`RemapError`] naming the device and action.
-    pub fn compile(specs: &[DeviceSpec]) -> Result<Self, RemapError> {
-        let mut devices = HashMap::new();
-        for spec in specs {
-            let compile = |maps: &[(u16, SpecTarget)]| -> Result<_, RemapError> {
+    pub fn compile(devices: &[InputDeviceConfig]) -> Result<Self, RemapError> {
+        let mut out = HashMap::new();
+        for device in devices {
+            let compile = |maps: &[KeyMapEntry]| -> Result<_, RemapError> {
                 maps.iter()
-                    .map(|(src, target)| {
-                        let target = match target {
-                            SpecTarget::Key(code) => RemapTarget::Key(*code),
-                            SpecTarget::Action(text) => {
+                    .map(|entry| {
+                        let target = match &entry.target {
+                            KeyMapTarget::Key(code) => RemapTarget::Key(*code),
+                            KeyMapTarget::Action(text) => {
                                 RemapTarget::Action(text.parse().map_err(|source| RemapError {
-                                    vendor: spec.vendor,
-                                    product: spec.product,
+                                    vendor: device.vendor,
+                                    product: device.product,
                                     action: text.clone(),
                                     source,
                                 })?)
                             }
                         };
-                        Ok((*src, target))
+                        Ok((entry.source, target))
                     })
                     .collect::<Result<HashMap<_, _>, _>>()
             };
             let table = DeviceTable {
-                base: compile(&spec.maps)?,
-                layer: match &spec.layer {
-                    Some((key, maps)) => Some((*key, compile(maps)?)),
+                base: compile(&device.maps)?,
+                layer: match &device.layer {
+                    Some(layer) => Some((layer.key, compile(&layer.maps)?)),
                     None => None,
                 },
             };
-            devices.insert((spec.vendor, spec.product), table);
+            out.insert((device.vendor, device.product), table);
         }
-        Ok(Self { devices })
+        Ok(Self { devices: out })
+    }
+
+    /// The set to use for `devices`: compiled, or on a [`RemapError`] `current` kept as a whole
+    /// and the error returned for logging (the shape of the compositor's `plan_bindings`).
+    #[must_use]
+    pub fn compile_or_keep(
+        current: &RemapSet,
+        devices: &[InputDeviceConfig],
+    ) -> (RemapSet, Option<RemapError>) {
+        match Self::compile(devices) {
+            Ok(next) => (next, None),
+            Err(err) => (current.clone(), Some(err)),
+        }
     }
 
     /// Whether no device is configured.
@@ -147,8 +142,11 @@ enum Recorded {
 #[derive(Debug, Clone, Default)]
 pub struct Remapper {
     set: RemapSet,
-    ledger: HashMap<(String, u16), Recorded>,
+    /// Per source id (an entry exists only while it holds a key): original code -> outcome.
+    ledger: HashMap<String, HashMap<u16, Recorded>>,
     holders: HashMap<u16, u32>,
+    /// Held layer keys per device (across all its sources).
+    layers_held: HashMap<(u16, u16), u32>,
 }
 
 impl Remapper {
@@ -158,48 +156,43 @@ impl Remapper {
         Self::default()
     }
 
+    /// The current table set.
+    #[must_use]
+    pub fn remaps(&self) -> &RemapSet {
+        &self.set
+    }
+
     /// Swaps in a new table set. The ledger and holder counts survive, so a key held across a
     /// reload still releases as it was pressed.
     pub fn set_remaps(&mut self, set: RemapSet) {
         self.set = set;
     }
 
-    /// Forgets every ledger entry of `source` (a removed device), keeping the holder counts in
-    /// step, so a reused source id inherits no held key or layer.
+    /// Forgets every ledger entry of `source` (a removed device), keeping the holder and layer
+    /// counts in step, so a reused source id inherits no held key or layer.
     pub fn remove_source(&mut self, source: &str) {
-        let mut released = Vec::new();
-        self.ledger.retain(|(src, _), rec| {
-            if src != source {
-                return true;
-            }
-            if let Recorded::Forward(code) = rec {
-                released.push(*code);
-            }
-            false
-        });
-        for code in released {
-            self.release_holder(code);
+        let Some(entries) = self.ledger.remove(source) else {
+            return;
+        };
+        for rec in entries.into_values() {
+            self.release_recorded(rec);
         }
     }
 
     fn layer_held(&self, device: (u16, u16)) -> bool {
-        self.ledger
-            .values()
-            .any(|rec| *rec == Recorded::Layer(device))
+        self.layers_held.contains_key(&device)
     }
 
-    /// Decrements `code`'s holders; true when it reached zero.
-    fn release_holder(&mut self, code: u16) -> bool {
-        match self.holders.get_mut(&code) {
-            Some(n) if *n > 1 => {
-                *n -= 1;
+    /// Drops one recorded press from the counts; true when it was a forward whose code's
+    /// holders reached zero.
+    fn release_recorded(&mut self, rec: Recorded) -> bool {
+        match rec {
+            Recorded::Forward(code) => release_count(&mut self.holders, code),
+            Recorded::Layer(device) => {
+                release_count(&mut self.layers_held, device);
                 false
             }
-            Some(_) => {
-                self.holders.remove(&code);
-                true
-            }
-            None => false,
+            Recorded::Swallow => false,
         }
     }
 
@@ -212,17 +205,26 @@ impl Remapper {
         code: u16,
         pressed: bool,
     ) -> RemapOutcome {
-        let ledger_key = (source.to_string(), code);
         if !pressed {
-            return match self.ledger.remove(&ledger_key) {
-                Some(Recorded::Forward(eff)) => {
-                    if self.release_holder(eff) {
+            let (recorded, emptied) = match self.ledger.get_mut(source) {
+                Some(entries) => (entries.remove(&code), entries.is_empty()),
+                None => (None, false),
+            };
+            if emptied {
+                self.ledger.remove(source);
+            }
+            return match recorded {
+                Some(rec @ Recorded::Forward(eff)) => {
+                    if self.release_recorded(rec) {
                         RemapOutcome::Forward(eff)
                     } else {
                         RemapOutcome::Swallow
                     }
                 }
-                Some(Recorded::Swallow | Recorded::Layer(_)) => RemapOutcome::Swallow,
+                Some(rec) => {
+                    self.release_recorded(rec);
+                    RemapOutcome::Swallow
+                }
                 // A release with no recorded press (held before startup): an unconfigured
                 // device's key forwards as before unless another source holds the code.
                 None => {
@@ -236,7 +238,11 @@ impl Remapper {
             };
         }
         // A repeated press (no release in between) changes nothing.
-        if self.ledger.contains_key(&ledger_key) {
+        if self
+            .ledger
+            .get(source)
+            .is_some_and(|entries| entries.contains_key(&code))
+        {
             return RemapOutcome::Swallow;
         }
         let device = selector.filter(|s| self.set.devices.contains_key(s));
@@ -264,7 +270,19 @@ impl Remapper {
                 }
             }
         };
-        self.ledger.insert(ledger_key, recorded);
+        // Allocates the source's id only on its first held key.
+        match self.ledger.get_mut(source) {
+            Some(entries) => {
+                entries.insert(code, recorded);
+            }
+            None => {
+                self.ledger
+                    .insert(source.to_string(), HashMap::from([(code, recorded)]));
+            }
+        }
+        if let Recorded::Layer(device) = recorded {
+            *self.layers_held.entry(device).or_insert(0) += 1;
+        }
         if let Some(outcome) = outcome {
             return outcome;
         }
@@ -280,6 +298,21 @@ impl Remapper {
             }
             _ => RemapOutcome::Swallow,
         }
+    }
+}
+
+/// Decrements `key`'s count, removing it at zero; true when it reached zero.
+fn release_count<K: std::hash::Hash + Eq>(counts: &mut HashMap<K, u32>, key: K) -> bool {
+    match counts.get_mut(&key) {
+        Some(n) if *n > 1 => {
+            *n -= 1;
+            false
+        }
+        Some(_) => {
+            counts.remove(&key);
+            true
+        }
+        None => false,
     }
 }
 
@@ -319,11 +352,23 @@ mod tests {
     const PAD_SOURCES: [u16; 10] = [GRAVE, K1, K2, K3, K4, TAB, Q, W, E, R];
     const DIGITS: [u16; 10] = [K1, K2, K3, K4, K5, K6, K7, K8, K9, K0];
 
-    fn key(src: u16, dst: u16) -> (u16, SpecTarget) {
-        (src, SpecTarget::Key(dst))
+    use crucible_config::InputDeviceLayer;
+
+    fn key(src: u16, dst: u16) -> KeyMapEntry {
+        KeyMapEntry {
+            source: src,
+            target: KeyMapTarget::Key(dst),
+        }
     }
 
-    fn arrows_and_enter() -> Vec<(u16, SpecTarget)> {
+    fn action(src: u16, text: &str) -> KeyMapEntry {
+        KeyMapEntry {
+            source: src,
+            target: KeyMapTarget::Action(text.into()),
+        }
+    }
+
+    fn arrows_and_enter() -> Vec<KeyMapEntry> {
         vec![
             key(UP, UP),
             key(DOWN, DOWN),
@@ -334,7 +379,7 @@ mod tests {
     }
 
     /// The docs' starting mapping.
-    fn starting() -> DeviceSpec {
+    fn starting() -> InputDeviceConfig {
         let mut maps: Vec<_> = PAD_SOURCES
             .iter()
             .zip(DIGITS)
@@ -342,7 +387,7 @@ mod tests {
             .collect();
         maps.extend(arrows_and_enter());
         maps.push(key(LEFTALT, LEFTMETA));
-        DeviceSpec {
+        InputDeviceConfig {
             vendor: PAD.0,
             product: PAD.1,
             maps,
@@ -351,12 +396,12 @@ mod tests {
     }
 
     /// The docs' reversed variant.
-    fn reversed() -> DeviceSpec {
+    fn reversed() -> InputDeviceConfig {
         let mut maps: Vec<_> = PAD_SOURCES
             .iter()
             .zip(DIGITS)
             .enumerate()
-            .map(|(i, (s, _))| (*s, SpecTarget::Action(format!("slot {}", (i + 1) % 10))))
+            .map(|(i, (s, _))| action(*s, &format!("slot {}", (i + 1) % 10)))
             .collect();
         maps.extend(arrows_and_enter());
         let layer = PAD_SOURCES
@@ -364,15 +409,18 @@ mod tests {
             .zip(DIGITS)
             .map(|(s, d)| key(*s, d))
             .collect();
-        DeviceSpec {
+        InputDeviceConfig {
             vendor: PAD.0,
             product: PAD.1,
             maps,
-            layer: Some((LEFTALT, layer)),
+            layer: Some(InputDeviceLayer {
+                key: LEFTALT,
+                maps: layer,
+            }),
         }
     }
 
-    fn remapper(spec: DeviceSpec) -> Remapper {
+    fn remapper(spec: InputDeviceConfig) -> Remapper {
         let mut r = Remapper::new();
         r.set_remaps(RemapSet::compile(&[spec]).unwrap());
         r
@@ -543,12 +591,34 @@ mod tests {
     }
 
     #[test]
+    fn device_removal_mid_press_keeps_other_holders_and_layers() {
+        let mut r = remapper(reversed());
+        let kbd = Some((0x046d, 0xc31c));
+        // The pad holds its layer on two nodes and K1 (via the layer); the keyboard holds K1 too.
+        r.process("pad-b", Some(PAD), LEFTALT, true);
+        r.process("pad", Some(PAD), LEFTALT, true);
+        assert_eq!(r.process("pad", Some(PAD), GRAVE, true), Forward(K1));
+        assert_eq!(r.process("kbd", kbd, K1, true), Swallow);
+        assert_eq!(r.holders.get(&K1), Some(&2));
+        assert_eq!(r.layers_held.get(&PAD), Some(&2));
+        r.remove_source("pad");
+        assert_eq!(r.holders.get(&K1), Some(&1));
+        assert_eq!(r.layers_held.get(&PAD), Some(&1));
+        assert!(!r.ledger.contains_key("pad"));
+        // The other node still holds the layer; the keyboard's release is the last K1 holder.
+        assert_eq!(tap(&mut r, "pad", Some(PAD), R), [Forward(K0), Forward(K0)]);
+        assert_eq!(r.process("kbd", kbd, K1, false), Forward(K1));
+        r.remove_source("pad-b");
+        assert!(r.holders.is_empty() && r.layers_held.is_empty() && r.ledger.is_empty());
+    }
+
+    #[test]
     fn bad_action_fails_compile_and_none_is_rejected() {
         for bad in ["none", "frobnicate", "slot 12"] {
-            let spec = DeviceSpec {
+            let spec = InputDeviceConfig {
                 vendor: PAD.0,
                 product: PAD.1,
-                maps: vec![(A, SpecTarget::Action(bad.into()))],
+                maps: vec![action(A, bad)],
                 layer: None,
             };
             let err = RemapSet::compile(&[spec]).unwrap_err();

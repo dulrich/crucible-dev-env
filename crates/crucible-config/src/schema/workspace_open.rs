@@ -2,13 +2,13 @@
 
 use crate::error::ConfigError;
 use crate::model::WorkspaceOpenConfig;
-use crate::reader::NodeReader;
+use crate::reader::{ChildRules, NodeReader};
 
 pub(super) fn parse_workspace_open(
     node: NodeReader<'_>,
 ) -> Result<WorkspaceOpenConfig, ConfigError> {
     let mut out = WorkspaceOpenConfig::default();
-    for child in node.children_strict(&[], &[])? {
+    for child in node.children(ChildRules::strict(&[], &[]))? {
         let child = child?;
         match child.name() {
             "live" => out.live = child.enum_arg_as("\"jump\" or \"bring\"", "live")?,

@@ -2,11 +2,11 @@
 
 use crate::error::ConfigError;
 use crate::model::IdleConfig;
-use crate::reader::NodeReader;
+use crate::reader::{ChildRules, NodeReader};
 
 pub(super) fn parse_idle(node: NodeReader<'_>) -> Result<IdleConfig, ConfigError> {
     let mut out = IdleConfig::default();
-    for child in node.children_strict(&[], &[])? {
+    for child in node.children(ChildRules::strict(&[], &[]))? {
         let child = child?;
         let slot = match child.name() {
             "lock-after" => &mut out.lock_after,

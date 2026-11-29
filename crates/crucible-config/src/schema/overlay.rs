@@ -5,12 +5,12 @@ use std::path::PathBuf;
 use crate::error::ConfigError;
 use crate::model::{LauncherConfig, PickerConfig};
 use crate::overlay::OverlayConfig;
-use crate::reader::NodeReader;
+use crate::reader::{ChildRules, NodeReader};
 
 /// Parses the `picker` block into its `root` directories and the `slots` badge setting.
 pub(super) fn parse_picker(node: NodeReader<'_>) -> Result<PickerConfig, ConfigError> {
     let mut out = PickerConfig::default();
-    for child in node.children(&["root"])? {
+    for child in node.children(ChildRules::loose(&["root"]))? {
         let child = child?;
         match child.name() {
             "root" => {
@@ -31,7 +31,7 @@ pub(super) fn parse_picker(node: NodeReader<'_>) -> Result<PickerConfig, ConfigE
 /// Parses `launcher { tui "name" "glob-*" … }` into the deduped entry list.
 pub(super) fn parse_launcher(node: NodeReader<'_>) -> Result<LauncherConfig, ConfigError> {
     let mut out = LauncherConfig::default();
-    for child in node.children(&["tui"])? {
+    for child in node.children(ChildRules::loose(&["tui"]))? {
         let child = child?;
         if child.name() != "tui" {
             return Err(child.unknown_node("launcher"));
@@ -59,7 +59,7 @@ pub(super) fn parse_launcher(node: NodeReader<'_>) -> Result<LauncherConfig, Con
 
 pub(super) fn parse_overlay(node: NodeReader<'_>) -> Result<OverlayConfig, ConfigError> {
     let mut out = OverlayConfig::default();
-    for child in node.children_strict(&[], &[])? {
+    for child in node.children(ChildRules::strict(&[], &[]))? {
         let child = child?;
         match child.name() {
             "border" => out.border = child.bool_arg()?,

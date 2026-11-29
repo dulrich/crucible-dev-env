@@ -2,11 +2,11 @@
 
 use crate::error::ConfigError;
 use crate::model::KeyboardConfig;
-use crate::reader::NodeReader;
+use crate::reader::{ChildRules, NodeReader};
 
 pub(super) fn parse_keyboard(node: NodeReader<'_>) -> Result<KeyboardConfig, ConfigError> {
     let mut out = KeyboardConfig::default();
-    for child in node.children_strict(&[], &[])? {
+    for child in node.children(ChildRules::strict(&[], &[]))? {
         let child = child?;
         match child.name() {
             "layouts" => {

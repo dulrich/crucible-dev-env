@@ -4,7 +4,7 @@
 
 /// Every accepted name with its evdev code: letters, digits, F1–F24, modifiers, navigation,
 /// editing keys, punctuation, keypad and a few media keys.
-pub const EVDEV_KEYS: &[(&str, u16)] = &[
+pub(crate) const EVDEV_KEYS: &[(&str, u16)] = &[
     ("KEY_ESC", 1),
     ("KEY_1", 2),
     ("KEY_2", 3),
@@ -137,15 +137,16 @@ pub const EVDEV_KEYS: &[(&str, u16)] = &[
 
 /// The evdev code for `name` (exact `KEY_*` spelling, case-insensitive), or `None`.
 #[must_use]
-pub fn evdev_code(name: &str) -> Option<u16> {
+pub(crate) fn evdev_code(name: &str) -> Option<u16> {
     EVDEV_KEYS
         .iter()
         .find_map(|(n, code)| n.eq_ignore_ascii_case(name).then_some(*code))
 }
 
-/// The `KEY_*` name for `code`, or `None` when the table does not list it.
-#[must_use]
-pub fn evdev_name(code: u16) -> Option<&'static str> {
+/// The `KEY_*` name for `code`, or `None` when the table does not list it (the table's
+/// round-trip test only).
+#[cfg(test)]
+fn evdev_name(code: u16) -> Option<&'static str> {
     EVDEV_KEYS
         .iter()
         .find_map(|(n, c)| (*c == code).then_some(*n))

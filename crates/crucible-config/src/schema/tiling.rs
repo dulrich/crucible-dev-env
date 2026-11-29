@@ -2,7 +2,7 @@
 
 use crate::error::ConfigError;
 use crate::model::{AppTiling, TerminalTiling, TilingConfig, clamp_ring, clamp_ring_inset};
-use crate::reader::NodeReader;
+use crate::reader::{ChildRules, NodeReader};
 
 /// One `terminal` line of `tiling`: `gap`, `ring`, `ring-inset` and `frame`.
 fn parse_terminal_tiling(
@@ -58,7 +58,7 @@ fn clamp_ring_warn(class: &str, gap: u32, ring: &mut u32) {
 
 pub(super) fn parse_tiling(node: NodeReader<'_>) -> Result<TilingConfig, ConfigError> {
     let mut out = TilingConfig::default();
-    for child in node.children(&["terminal-args"])? {
+    for child in node.children(ChildRules::loose(&["terminal-args"]))? {
         let child = child?;
         match child.name() {
             "terminal" => parse_terminal_tiling(child, &mut out.terminal)?,

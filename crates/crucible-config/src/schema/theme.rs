@@ -2,7 +2,7 @@
 //! cursor "#rrggbb"; accent "#rrggbb"; alpha 0.9; palette <0-15> "#rrggbb" }` block.
 
 use crate::error::ConfigError;
-use crate::reader::NodeReader;
+use crate::reader::{ChildRules, NodeReader};
 use crate::theme::{Milli, ThemeConfig, ThemeFont};
 
 /// The largest font size in points.
@@ -30,7 +30,7 @@ fn parse_font(child: &NodeReader<'_>) -> Result<ThemeFont, ConfigError> {
 
 pub(super) fn parse_theme(node: NodeReader<'_>) -> Result<ThemeConfig, ConfigError> {
     let mut theme = ThemeConfig::default();
-    for child in node.children_strict(&["palette"], &["font"])? {
+    for child in node.children(ChildRules::strict(&["palette"], &["font"]))? {
         let child = child?;
         match child.name() {
             "font" => theme.font = Some(parse_font(&child)?),
