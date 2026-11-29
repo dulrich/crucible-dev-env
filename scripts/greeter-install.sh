@@ -33,7 +33,8 @@ stops a unit: when cde-login or the unit changed it prints the one manual next s
 
 Options:
   --rollback       copy crucible.prev and cde-login.prev back over the installed
-                   binaries (both must exist; the .prev files are kept)
+                   binaries (both must exist, run and print the same --build id;
+                   the .prev files are kept)
   --dest-root DIR  test option: install under DIR instead of /, create missing
                    directories, and skip the root check, ownership and systemctl
   --build, --version  print this script's build id and exit
@@ -98,6 +99,11 @@ done_list=
 note_done() { done_list=${done_list:+$done_list, }$1; }
 fail() { die "$1; already replaced: ${done_list:-none}"; }
 
+# An in-flight temp file is removed on any exit; a signal exits 1 so the EXIT trap runs under dash.
+_tmp=
+trap 'rm -f "${_tmp:-}"' EXIT
+trap 'exit 1' INT TERM
+
 # replace <src> <dst> <mode>: write beside the target, set mode (and owner), rename into place.
 replace() {
 	_tmp=$(mktemp "$(dirname "$2")/.greeter-install.XXXXXX") || fail "cannot create a temp file beside $2"
@@ -107,6 +113,7 @@ replace() {
 		install -m "$3" "$1" "$_tmp" || { rm -f "$_tmp"; fail "cannot write $2"; }
 	fi
 	mv -f "$_tmp" "$2" || { rm -f "$_tmp"; fail "cannot rename into $2"; }
+	_tmp=
 }
 
 # meta_ok <file> <mode>: the mode (and, in a real run, root:root ownership) already match.
@@ -127,7 +134,7 @@ put() {
 		echo "fixed mode/owner: $2"
 	else
 		if [ "$6" -eq 1 ] && [ -e "$2" ]; then
-			cp -p "$2" "$2.prev" || fail "cannot write $2.prev"
+			replace "$2" "$2.prev" 755
 		fi
 		replace "$1" "$2" "$3"
 		echo "installed: $2"
@@ -140,7 +147,11 @@ put() {
 if [ "$rollback" -eq 1 ]; then
 	for n in crucible cde-login; do
 		[ -f "$bin/$n.prev" ] || die "nothing to roll back: $bin/$n.prev is missing (nothing was touched)"
+		[ -x "$bin/$n.prev" ] || die "$bin/$n.prev is not executable (nothing was touched)"
+		got=$("$bin/$n.prev" --build 2>&1) || die "$bin/$n.prev --build failed: $got (nothing was touched)"
+		case $n in crucible) prev_crucible=$got ;; *) prev_login=$got ;; esac
 	done
+	[ "$prev_crucible" = "$prev_login" ] || die "$bin/crucible.prev ($prev_crucible) and $bin/cde-login.prev ($prev_login) are not one build (nothing was touched)"
 	for n in crucible cde-login; do
 		if [ -f "$bin/$n" ] && cmp -s "$bin/$n.prev" "$bin/$n" && meta_ok "$bin/$n" 755; then continue; fi
 		replace "$bin/$n.prev" "$bin/$n" 755
