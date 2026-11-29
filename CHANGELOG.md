@@ -4,6 +4,26 @@ All notable changes to Crucible Dev Env are recorded here, in the [Keep a Change
 
 CDE uses pre-1.0 semantic versioning: a breaking change to the config, `session.kdl` or the IPC protocol bumps the minor version; anything else bumps the patch.
 
+## 0.9.0 — 2026-11-28
+
+### Added
+
+- `crucible check-runtime [--device <path>]` checks the runtime-loaded graphics path the compositor needs: it loads `libEGL.so.1`, reads the EGL client extensions, and creates a GBM device, EGL display and context on the render node. Without a readable node it falls back to a software EGL device. The node is `--device`, else a non-empty `CDE_DRM_DEVICE`, else the first read-write `renderD*`. One verdict line per check goes to stdout. Exit 1 on any FAIL, 2 on a bad argument.
+
+### Changed
+
+- **Breaking (config):** an `input-device` `map` whose source is the device's `layer` key, in the base table or inside the layer, is now a located config error that rejects the file. Such a map could never fire, because the layer key is swallowed. Migration: delete the `map` line for the layer key, or pick a different layer key.
+- The deploy runs the staged `crucible check-runtime` on every target host before installing and stops with its FAIL lines. A host whose EGL/GBM libraries are missing or broken no longer gets a binary that fails only at session start.
+- `cde-greeter-install` writes its `.prev` backups atomically. `--rollback` now requires both `.prev` files to be executable and to report the same `--build` id, and refuses before writing anything otherwise.
+- `cde-login` refuses a login for which logind registered no session. The greeter shows the error, and the PAM session is closed rather than left running without a seat session.
+- `crucible` exits 1 with `cannot create the Wayland socket` when it cannot bind its Wayland socket, instead of panicking. The socket is bound before any backend initialises.
+- `cde:` links (`crucible url`) skip a stale socket in `$XDG_RUNTIME_DIR/cde/` when a live one sits beside it.
+- `open-folder` and `capture` requests refuse a non-UTF-8 path instead of sending a lossy copy. The wire text for valid paths is unchanged.
+
+### Fixed
+
+- `crucible url` escapes `&`, `<` and `>` in its desktop-notification body, so a failure reason containing markup characters shows as written.
+
 ## 0.8.5 — 2026-11-28
 
 ### Added
