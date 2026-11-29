@@ -4,6 +4,19 @@ All notable changes to Crucible Dev Env are recorded here, in the [Keep a Change
 
 CDE uses pre-1.0 semantic versioning: a breaking change to the config, `session.kdl` or the IPC protocol bumps the minor version; anything else bumps the patch.
 
+## 0.8.5 — 2026-11-28
+
+### Added
+
+- Frame pacing for native-Wayland Vulkan clients: CDE advertises `wp_fifo_manager_v1` (v1) and `wp_presentation` (v2, on `CLOCK_MONOTONIC`). A FIFO client (Mesa RADV, Godot on Vulkan) is paced by the frames that actually reach the screen. On DRM that is the page flip of the frame that showed its update; queueing or an empty render never releases it. Godot no longer warns `FIFO protocol not found` or falls back to MAILBOX.
+- Presentation feedback covers every rendered surface role (windows, layer surfaces, lock surface, cursor, drag icon, XWayland). Each feedback ends in exactly one `presented` or `discarded`.
+- Unlocked layer-shell surfaces get frame callbacks, at the same time and throttle as windows.
+
+### Changed
+
+- A hidden or off-screen FIFO client (other workspace, stacked behind, output off) runs at about one frame per second until shown again: its pending updates resolve after about 1 s, neither blocking it forever nor letting it spin. Its presentation feedback is reported `discarded`.
+- `wp_presentation` feedback no longer reports the per-surface zero-copy flag; the hardware clock, completion and vsync flags are unchanged.
+
 ## 0.8.4 — 2026-11-25
 
 ### Changed
