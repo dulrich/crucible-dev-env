@@ -234,10 +234,16 @@ impl<B: Backend + 'static> CrucibleState<B> {
     }
 
     /// Sends `output`'s post-render frame callbacks at `time` with `throttle`: the lock surface's
-    /// while locked, every mapped window's, and the drag icon's.
+    /// while locked, `output`'s layer surfaces while unlocked, every mapped window's, and the
+    /// drag icon's.
     pub(crate) fn finish_frame(&self, output: &Output, time: Duration, throttle: Option<Duration>) {
         if self.session_lock.is_locked() {
             crate::lock::send_lock_frames(&self.session_lock, output, time, throttle);
+        } else {
+            let map = smithay::desktop::layer_map_for_output(output);
+            for layer in map.layers() {
+                layer.send_frame(output, time, throttle, |_, _| Some(output.clone()));
+            }
         }
         self.space.elements().for_each(|window| {
             window.send_frame(output, time, throttle, |_, _| Some(output.clone()));

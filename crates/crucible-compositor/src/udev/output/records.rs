@@ -104,12 +104,8 @@ pub(in crate::udev) struct SurfaceData {
     /// The Smithay output mapped into the shared [`Space`].
     pub(super) output: Output,
     /// The DRM compositor for this CRTC: owns the GBM swapchain and frame submission.
-    pub drm_output: DrmOutput<
-        GbmAllocator<DrmDeviceFd>,
-        GbmFramebufferExporter<DrmDeviceFd>,
-        Option<OutputPresentationFeedback>,
-        DrmDeviceFd,
-    >,
+    pub drm_output:
+        DrmOutput<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>,
     /// Per-output dmabuf feedback sent after each frame; `None` keeps the default feedback.
     pub dmabuf_feedback: Option<SurfaceDmabufFeedback>,
     /// Idle power state (DPMS off via `DrmCompositor::clear`).
@@ -117,6 +113,8 @@ pub(in crate::udev) struct SurfaceData {
     /// Once-flags for the `startup:` timing lines (first frame queued, first flip completed).
     pub first_frame: crate::startup::FirstOnly,
     pub first_flip: crate::startup::FirstOnly,
+    /// Frame-pacing side record mirroring the DRM pending/queued frames (plan 56).
+    pub pacing: crate::frame_pacing::FrameSlots,
 }
 
 /// What [`CrucibleState::frame_finish`] does with a page-flip completion, given the power mark.

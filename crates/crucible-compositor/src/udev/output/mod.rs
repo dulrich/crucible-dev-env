@@ -25,7 +25,7 @@ use smithay::{
             multigpu::{GpuManager, gbm::GbmGlesBackend},
         },
     },
-    desktop::{Space, utils::OutputPresentationFeedback},
+    desktop::Space,
     output::{Mode as WlMode, Output, PhysicalProperties},
     reexports::{
         drm::control::{self as drm_control, Device as _, ModeTypeFlags, connector, crtc},

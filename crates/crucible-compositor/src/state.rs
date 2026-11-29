@@ -19,6 +19,8 @@
 //! - **cursor shape** (`wp_cursor_shape_manager_v1`, [`CursorShapeManagerState`]) — clients ask for
 //!   a named pointer shape instead of loading a theme; it reaches `cursor_image` as
 //!   `CursorImageStatus::Named` and is drawn by [`crate::cursor`].
+//! - **fifo + presentation** (`wp_fifo_manager_v1` managed, `wp_presentation` on the monotonic
+//!   clock) — barriers and feedback resolve per presented frame in [`crate::frame_pacing`].
 //!
 //! The structure mirrors anvil's `AnvilState`/`Backend` split (a state struct generic over a
 //! backend trait, with backend specifics isolated in `winit.rs`/`udev.rs`) so anvil-derived code
@@ -33,8 +35,7 @@ pub use backend::{Backend, ClientState};
 pub use pending_focus::{PendingFocus, defer_focus};
 pub(crate) use surface_output::root_surface;
 pub use surface_output::{
-    send_dmabuf_feedback, send_dnd_icon_frames, take_presentation_feedback,
-    update_primary_scanout_output,
+    send_dmabuf_feedback, send_dnd_icon_frames, update_primary_scanout_output,
 };
 
 use std::sync::{Arc, atomic::AtomicBool};
@@ -151,6 +152,12 @@ pub struct CrucibleState<B: Backend + 'static> {
     /// `wp_viewporter` global state: lets fractional-scale clients map a native-resolution buffer
     /// onto their logical size.
     pub viewporter_state: ViewporterState,
+    /// `wp_fifo_manager_v1` global state (managed mode: Smithay places the blockers).
+    pub fifo_manager_state: smithay::wayland::fifo::FifoManagerState,
+    /// `wp_presentation` global state, on the monotonic [`Self::clock`].
+    pub presentation_state: smithay::wayland::presentation::PresentationState,
+    /// The frame-pacing update registry and its deadline timer; see [`crate::frame_pacing`].
+    pub frame_pacing: crate::frame_pacing::FramePacing,
     /// `zwp_relative_pointer_manager_v1` + `zwp_pointer_constraints_v1` globals and CDE's
     /// constraint activation state; see [`crate::pointer_lock`].
     pub pointer_lock: crate::pointer_lock::PointerLockState,
@@ -340,6 +347,9 @@ impl<B: Backend + 'static> CrucibleState<B> {
             smithay::wayland::shell::xdg::decoration::XdgDecorationState::new::<Self>(&dh);
         let fractional_scale_state = FractionalScaleManagerState::new::<Self>(&dh);
         let viewporter_state = ViewporterState::new::<Self>(&dh);
+        let fifo_manager_state = smithay::wayland::fifo::FifoManagerState::new::<Self>(&dh);
+        let presentation_state =
+            smithay::wayland::presentation::PresentationState::new::<Self>(&dh, clock.id() as u32);
         let pointer_lock = crate::pointer_lock::PointerLockState::new::<B>(&dh);
         let session_lock = crate::lock::SessionLock::new(
             smithay::wayland::session_lock::SessionLockManagerState::new::<Self, _>(&dh, |_| true),
@@ -422,6 +432,9 @@ impl<B: Backend + 'static> CrucibleState<B> {
             xdg_decoration_state,
             fractional_scale_state,
             viewporter_state,
+            fifo_manager_state,
+            presentation_state,
+            frame_pacing: crate::frame_pacing::FramePacing::default(),
             pointer_lock,
             seat_state,
             seat,

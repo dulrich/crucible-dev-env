@@ -1,5 +1,6 @@
 //! Per-output surface bookkeeping: fractional scale, drag-icon frame callbacks and the three
-//! per-frame surface walks (primary scan-out output, dmabuf feedback, presentation feedback).
+//! per-frame surface walks (primary scan-out output, dmabuf feedback). Presentation feedback is
+//! taken at commit time by [`crate::frame_pacing`].
 
 use smithay::{
     backend::renderer::element::{
@@ -8,7 +9,6 @@ use smithay::{
     desktop::{
         LayerSurface, Space,
         utils::{
-            OutputPresentationFeedback, surface_presentation_feedback_flags_from_states,
             surface_primary_scanout_output, update_surface_primary_scanout_output,
             with_surfaces_surface_tree,
         },
@@ -179,8 +179,7 @@ enum SurfaceOwner<'a> {
 
 /// Visits the windows passing `filter` (in `Space` order), then `output`'s layer surfaces.
 ///
-/// The one element-selection shared by the scan-out, dmabuf-feedback and presentation-feedback
-/// walks; the per-surface operation is the callback's. The drag icon is not part of this set.
+/// The one element-selection shared by the scan-out and dmabuf-feedback walks; the per-surface operation is the callback's. The drag icon is not part of this set.
 fn for_each_surface_on(
     space: &Space<WindowElement>,
     output: &Output,
@@ -267,41 +266,6 @@ pub fn send_dmabuf_feedback(
             }
         },
     );
-}
-
-/// Collects the [`OutputPresentationFeedback`] for everything visible on `output`.
-///
-/// Walks the mapped windows overlapping `output` (and its layer surfaces) and gathers their
-/// presentation feedback so the DRM backend can call `feedback.presented(..)` after the page-flip
-/// completes, telling clients exactly when their frame hit the screen. Mirrors anvil's helper.
-pub fn take_presentation_feedback(
-    output: &Output,
-    space: &Space<WindowElement>,
-    render_element_states: &RenderElementStates,
-) -> OutputPresentationFeedback {
-    let mut output_presentation_feedback = OutputPresentationFeedback::new(output);
-    let flags = |surface: &WlSurface, _: &smithay::wayland::compositor::SurfaceData| {
-        surface_presentation_feedback_flags_from_states(surface, None, render_element_states)
-    };
-    for_each_surface_on(
-        space,
-        output,
-        WindowFilter::OverlappingOutput,
-        |owner| match owner {
-            SurfaceOwner::Window(window) => window.0.take_presentation_feedback(
-                &mut output_presentation_feedback,
-                surface_primary_scanout_output,
-                flags,
-            ),
-            SurfaceOwner::Layer(layer) => layer.take_presentation_feedback(
-                &mut output_presentation_feedback,
-                surface_primary_scanout_output,
-                flags,
-            ),
-        },
-    );
-
-    output_presentation_feedback
 }
 
 #[cfg(test)]

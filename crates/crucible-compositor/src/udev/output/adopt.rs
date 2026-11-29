@@ -308,6 +308,7 @@ impl CrucibleState<UdevData> {
             power: PowerMark::default(),
             first_frame: Default::default(),
             first_flip: Default::default(),
+            pacing: Default::default(),
         };
         device.surfaces.insert(crtc, surface);
         // A new CRTC has no night-light record: make sure it is tinted if the schedule says so.

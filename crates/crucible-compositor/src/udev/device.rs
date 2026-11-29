@@ -36,7 +36,6 @@ use smithay::{
         },
         udev::{all_gpus, primary_gpu},
     },
-    desktop::utils::OutputPresentationFeedback,
     reexports::{calloop::RegistrationToken, drm::control::crtc, rustix::fs::OFlags},
     utils::DeviceFd,
 };
@@ -70,7 +69,7 @@ pub(super) struct BackendData {
     pub drm_output_manager: DrmOutputManager<
         GbmAllocator<DrmDeviceFd>,
         GbmFramebufferExporter<DrmDeviceFd>,
-        Option<OutputPresentationFeedback>,
+        (),
         DrmDeviceFd,
     >,
     /// Tracks connector connect/disconnect across `scan_connectors` calls.

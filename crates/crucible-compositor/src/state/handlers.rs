@@ -58,12 +58,15 @@ impl<B: Backend + 'static> CompositorHandler for CrucibleState<B> {
     fn destroyed(&mut self, surface: &WlSurface) {
         self.forget_surface_identity(surface);
         self.forget_reveal(surface);
+        self.frame_pacing_destroyed(surface);
     }
 
     fn commit(&mut self, surface: &WlSurface) {
         // Register the committed buffer with Smithay's bookkeeping, then let the backend import it.
         on_commit_buffer_handler::<Self>(surface);
         self.backend_data.early_import(surface);
+        // Frame pacing (plan 56): register this applied update's fifo barrier / feedback.
+        self.frame_pacing_commit(surface);
 
         // Notify the mapped window (if any) that its root surface committed, so its cached state
         // (size/geometry) refreshes. Walk up to the root surface first for subsurfaces.

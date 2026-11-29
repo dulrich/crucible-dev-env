@@ -185,6 +185,8 @@ impl UdevData {
         match surface.drm_output.with_compositor(|c| c.clear()) {
             Ok(()) => {
                 surface.power.powered_off();
+                // `clear` dropped the pending and queued frames; their updates stay registered.
+                surface.pacing.clear();
                 true
             }
             Err(err) => {

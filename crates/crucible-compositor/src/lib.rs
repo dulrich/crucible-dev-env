@@ -51,6 +51,9 @@ pub mod autostart;
 /// Per-frame rendering and presentation.
 pub mod render;
 
+/// Frame pacing: `wp_fifo_v1` barriers and `wp_presentation` feedback resolved per frame (plan 56).
+pub mod frame_pacing;
+
 /// `zwp_linux_dmabuf_v1` global creation and import notification shared by both backends.
 pub mod dmabuf;
 
