@@ -2,6 +2,56 @@
 
 use super::*;
 
+/// A spawned session: the child is the session (its end closes PAM), so no handle is kept.
+pub(super) struct Running<H: SessionHandle> {
+    pub(super) child: H::Child,
+    pub(super) started: Instant,
+}
+
+/// A `start_session` waiting for the handed-off session to close.
+pub(super) struct Queued<H> {
+    pub(super) handle: H,
+    pub(super) account: String,
+    pub(super) cmd: Vec<String>,
+    pub(super) env: Vec<String>,
+    pub(super) deadline: Instant,
+}
+
+pub(super) enum UserSession<H: SessionHandle> {
+    None,
+    /// The open request is outstanding.
+    Opening {
+        handle: H,
+        account: String,
+        cmd: Vec<String>,
+        env: Vec<String>,
+    },
+    /// The spawn request is outstanding; `ready` is the ready pipe's read end.
+    Spawning {
+        handle: H,
+        account: String,
+        ready: OwnedFd,
+    },
+    /// Spawned, waiting for `ready`.
+    Starting {
+        run: Running<H>,
+        ready: OwnedFd,
+        deadline: Instant,
+    },
+    Running {
+        run: Running<H>,
+        /// The session channel, kept open after `ready` for the `quit` notice; `None` after EOF.
+        chan: Option<OwnedFd>,
+    },
+    /// The session sent `quit`: the greeter was brought up for it and the session is closing,
+    /// optionally with the next `start_session` queued behind it.
+    Closing {
+        run: Running<H>,
+        chan: Option<OwnedFd>,
+        queued: Option<Queued<H>>,
+    },
+}
+
 impl<B: Backend, V: Vt> Daemon<B, V> {
     // ---- session channel ---------------------------------------------------------------------
 
@@ -56,7 +106,12 @@ impl<B: Backend, V: Vt> Daemon<B, V> {
             Greeter::Up { .. } | Greeter::Starting(_) => self.switch_to_greeter(),
             Greeter::Idle | Greeter::Retry(_) => match crate::sys::pipe_cloexec(0) {
                 Ok(pipe) => self.start_greeter(now, Some(pipe)),
-                Err(e) => self.greeter_failed(now, &SeamError::Other(format!("pipe: {e}")), true),
+                Err(e) => self.greeter_failed_with(
+                    now,
+                    &SeamError::Other(format!("pipe: {e}")),
+                    true,
+                    true,
+                ),
             },
         }
         self.drive(now);

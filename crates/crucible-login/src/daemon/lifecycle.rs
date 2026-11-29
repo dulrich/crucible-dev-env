@@ -17,12 +17,17 @@ impl<B: Backend, V: Vt> Daemon<B, V> {
         }
         let hand_off = match &mut self.greeter {
             Greeter::Up { hand_off, .. } => Some(hand_off),
-            Greeter::Starting(g) => Some(&mut g.hand_off),
+            Greeter::Starting(GreeterStart {
+                kind: StartKind::Logout { hand_off, .. },
+                ..
+            }) => Some(hand_off),
             _ => None,
         };
         if let Some(h) = hand_off
             && h.as_ref().is_some_and(|h| now >= h.deadline)
         {
+            // A start stays `Logout` with no hand-off: the switch below is its one switch, and
+            // its completion (still a logout start) does not switch again.
             *h = None;
             tracing::warn!("logout: fallback (greeter not ready after {LOGOUT_WAIT:?})");
             self.switch_to_greeter();

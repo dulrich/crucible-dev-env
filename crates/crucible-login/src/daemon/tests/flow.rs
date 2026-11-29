@@ -223,3 +223,24 @@ fn ready_bytes_rule() {
     assert!(ready_seen(b"ready\n"));
     assert!(!ready_seen(b"rea"));
 }
+
+#[test]
+fn user_open_error_text_reaches_the_greeter() {
+    let (mut d, s, now) = setup(&[]);
+    s.borrow_mut().user_open_err = Some("logind registered no session on tty8".into());
+    create(&mut d, "alice", now);
+    answer(&mut d, "pw", now);
+    match start_cmd(&mut d, now) {
+        Some(Response::Error { description, .. }) => {
+            assert_eq!(description, "logind registered no session on tty8");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!d.session_active());
+    let l = log(&s);
+    assert!(
+        l.iter()
+            .any(|e| e.starts_with("close #") && e.ends_with(" user")),
+        "{l:#?}"
+    );
+}

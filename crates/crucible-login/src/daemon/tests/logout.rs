@@ -214,3 +214,43 @@ fn a4_a_session_that_ends_is_closed_by_its_child_not_the_daemon() {
     assert_eq!(count_after(&l, "exited", "close #"), 0, "{l:#?}");
     assert!(!d.session_active());
 }
+
+#[test]
+fn fallback_during_logout_start_switches_once_and_still_hands_over_the_ready_fd() {
+    let (mut d, s, now) = setup(&[]);
+    running_session(&mut d, &s, now);
+    s.borrow_mut().hold = true;
+    assert_eq!(input(&mut d, b"quit\n", false, now), None);
+    tick(&mut d, now + LOGOUT_WAIT);
+    assert_eq!(count_after(&log(&s), "running", "activate"), 1);
+    assert_eq!(d.next_deadline(), None, "the fallback took the hand-off");
+    s.borrow_mut().hold = false;
+    d.on_worker_input(now + LOGOUT_WAIT);
+    let l = log(&s);
+    assert!(d.greeter_running() && d.greeter_ready_fd().is_none());
+    assert_eq!(
+        count_after(&l, "running", "activate"),
+        1,
+        "the completed logout start does not switch again"
+    );
+    assert!(
+        l[pos(&l, "running")..]
+            .iter()
+            .any(|e| e.starts_with("spawn _greetd") && e.ends_with("fd=Some(3)")),
+        "{l:#?}"
+    );
+}
+
+#[test]
+fn logout_start_failing_after_the_fallback_does_not_switch_again() {
+    let (mut d, s, now) = setup(&[]);
+    running_session(&mut d, &s, now);
+    s.borrow_mut().hold = true;
+    s.borrow_mut().fail_spawn = 1;
+    input(&mut d, b"quit\n", false, now);
+    tick(&mut d, now + LOGOUT_WAIT);
+    s.borrow_mut().hold = false;
+    d.on_worker_input(now + LOGOUT_WAIT);
+    assert!(!d.greeter_running() && d.greeter_due().is_some());
+    assert_eq!(count_after(&log(&s), "running", "activate"), 1);
+}

@@ -89,6 +89,8 @@ struct Shared {
     greeter_prompts: bool,
     /// The next this many opens fail.
     fail_open: usize,
+    /// The next user-class open fails with this text (as a worker `Rep::Error`).
+    user_open_err: Option<String>,
     /// The next this many spawns fail.
     fail_spawn: usize,
     /// The next this many spawns see the worker exit before its reply (EOF).
@@ -195,6 +197,12 @@ impl SessionHandle for FakeHandle {
         if s.fail_open > 0 {
             s.fail_open -= 1;
             self.reply = Some(Err(SeamError::Other("open failed".into())));
+            return Ok(());
+        }
+        if self.class == Class::User
+            && let Some(m) = s.user_open_err.take()
+        {
+            self.reply = Some(Err(SeamError::Other(m)));
             return Ok(());
         }
         s.log.push(format!(

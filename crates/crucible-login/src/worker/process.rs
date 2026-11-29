@@ -198,12 +198,35 @@ fn serve_open(
         Ok::<(), crate::pam::PamError>(())
     })();
     match r {
-        Ok(()) => reply(sock, &Rep::Ok),
+        // `phase` stays `Opened`: the daemon answers the error with `Close`, and the teardown
+        // then closes the PAM session and deletes the credentials.
+        Ok(()) => match require_session_id(&pam.envlist(), vt) {
+            Ok(()) => reply(sock, &Rep::Ok),
+            Err(m) => {
+                tracing::error!("{m}");
+                reply(sock, &Rep::Error(m))
+            }
+        },
         Err(e) => reply(
             sock,
             &Rep::Error(format!("opening the session: {}", e.message)),
         ),
     };
+}
+
+/// The logind session id `pam_systemd` put in the PAM env (`XDG_SESSION_ID=<non-empty>`).
+fn logind_session_id(env: &[String]) -> Option<&str> {
+    env.iter()
+        .find_map(|kv| kv.strip_prefix("XDG_SESSION_ID="))
+        .filter(|id| !id.is_empty())
+}
+
+/// An opened session must be registered with logind: both PAM services reach `pam_systemd`, so
+/// a healthy open always carries the id, and without one the session cannot run.
+fn require_session_id(env: &[String], vt: u32) -> Result<(), String> {
+    logind_session_id(env)
+        .map(|_| ())
+        .ok_or_else(|| format!("logind registered no session on tty{vt}"))
 }
 
 /// What the user process is: the account from authentication, the class from the fork, the VT
@@ -332,6 +355,25 @@ fn wait_user(pid: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logind_session_id_present_absent_empty_lookalike() {
+        let env = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            logind_session_id(&env(&["XDG_SEAT=seat0", "XDG_SESSION_ID=3"])),
+            Some("3")
+        );
+        assert_eq!(logind_session_id(&env(&["XDG_SEAT=seat0"])), None);
+        assert_eq!(logind_session_id(&env(&[])), None);
+        assert_eq!(logind_session_id(&env(&["XDG_SESSION_ID="])), None);
+        assert_eq!(logind_session_id(&env(&["XDG_SESSION_ID_X=1"])), None);
+        assert_eq!(logind_session_id(&env(&["X_XDG_SESSION_ID=1"])), None);
+        assert_eq!(require_session_id(&env(&["XDG_SESSION_ID=c2"]), 8), Ok(()));
+        assert_eq!(
+            require_session_id(&env(&["XDG_SESSION_ID_X=1"]), 8),
+            Err("logind registered no session on tty8".into())
+        );
+    }
 
     #[test]
     fn teardown_undoes_exactly_the_phase_reached() {

@@ -27,7 +27,9 @@ mod lifecycle;
 mod requests;
 mod session;
 
+use greeter::{Greeter, GreeterStart, StartKind};
 use lifecycle::reap;
+use session::{Running, UserSession};
 
 /// The fd number the ready pipe's write end gets in the session process.
 pub const READY_FD: RawFd = 3;
@@ -110,12 +112,6 @@ pub fn quit_seen(buf: &[u8]) -> bool {
     buf.windows(4).any(|w| w == b"quit")
 }
 
-/// A spawned session: the child is the session (its end closes PAM), so no handle is kept.
-struct Running<H: SessionHandle> {
-    child: H::Child,
-    started: Instant,
-}
-
 /// The opaque id the server gives each greeter-socket connection; a reply goes to the id that
 /// asked.
 pub type ClientId = u64;
@@ -138,87 +134,6 @@ enum Auth<H> {
     /// Waiting for the user's answer to a prompt.
     Pending(H),
     Authenticated(H, String),
-}
-
-/// The logout greeter's ready pipe while the hand-off waits for it to draw.
-struct HandOff {
-    ready: OwnedFd,
-    deadline: Instant,
-}
-
-/// Where a greeter start is in its reply-driven sequence.
-#[derive(Debug, Clone, Copy)]
-enum GreeterPhase {
-    /// The n-th step request is outstanding.
-    Auth(usize),
-    Open,
-    Spawn,
-}
-
-struct GreeterStart<H> {
-    handle: H,
-    phase: GreeterPhase,
-    /// A logout start: the VT switch belongs to the hand-off, not to the start.
-    logout: bool,
-    /// The logout ready pipe's write end, until the spawn request carries it.
-    ready_w: Option<OwnedFd>,
-    hand_off: Option<HandOff>,
-}
-
-enum Greeter<H: SessionHandle> {
-    Idle,
-    /// A restart is scheduled.
-    Retry(Instant),
-    /// A start is waiting for a worker reply.
-    Starting(GreeterStart<H>),
-    Up {
-        run: Running<H>,
-        hand_off: Option<HandOff>,
-    },
-}
-
-/// A `start_session` waiting for the handed-off session to close.
-struct Queued<H> {
-    handle: H,
-    account: String,
-    cmd: Vec<String>,
-    env: Vec<String>,
-    deadline: Instant,
-}
-
-enum UserSession<H: SessionHandle> {
-    None,
-    /// The open request is outstanding.
-    Opening {
-        handle: H,
-        account: String,
-        cmd: Vec<String>,
-        env: Vec<String>,
-    },
-    /// The spawn request is outstanding; `ready` is the ready pipe's read end.
-    Spawning {
-        handle: H,
-        account: String,
-        ready: OwnedFd,
-    },
-    /// Spawned, waiting for `ready`.
-    Starting {
-        run: Running<H>,
-        ready: OwnedFd,
-        deadline: Instant,
-    },
-    Running {
-        run: Running<H>,
-        /// The session channel, kept open after `ready` for the `quit` notice; `None` after EOF.
-        chan: Option<OwnedFd>,
-    },
-    /// The session sent `quit`: the greeter was brought up for it and the session is closing,
-    /// optionally with the next `start_session` queued behind it.
-    Closing {
-        run: Running<H>,
-        chan: Option<OwnedFd>,
-        queued: Option<Queued<H>>,
-    },
 }
 
 /// The daemon state machine.
@@ -427,7 +342,11 @@ impl<B: Backend, V: Vt> Daemon<B, V> {
                 hand_off: Some(h), ..
             } => Some(h.deadline),
             Greeter::Starting(GreeterStart {
-                hand_off: Some(h), ..
+                kind:
+                    StartKind::Logout {
+                        hand_off: Some(h), ..
+                    },
+                ..
             }) => Some(h.deadline),
             _ => None,
         };
