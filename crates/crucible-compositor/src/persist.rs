@@ -62,7 +62,7 @@ use candidates::SavedRootCache;
 use overlay::Overlay;
 pub(crate) use overlay::PickerMode;
 use placement::{PENDING_TTL, Pending, Target};
-use workspace::restore_target;
+use workspace::{restore_target, saved_open_target};
 
 /// Auto-save / config-poll cadence.
 pub const TICK: Duration = Duration::from_secs(1);
@@ -374,7 +374,14 @@ impl<B: Backend + 'static> CrucibleState<B> {
                     .persist
                     .file_of(name)
                     .and_then(|p| store::load(&p).map_err(|e| e.to_string()))
-                    .and_then(|r| self.restore_on(r, Some(&out.output)));
+                    .and_then(|r| {
+                        let output = restore_target(
+                            Some(&out.output),
+                            &self.connected_outputs(),
+                            self.layout.world.focused_output(),
+                        );
+                        self.restore_on(r, output)
+                    });
                 match outcome {
                     Ok(()) => restored = true,
                     Err(reason) => warn!(name, reason, "session workspace not restored"),
@@ -652,19 +659,19 @@ impl<B: Backend + 'static> CrucibleState<B> {
 
     /// Restores a saved workspace the user opened (`ipc_open`, open-folder), placed by
     /// `workspace-open { saved }`. Startup restore does not come through here: it passes the
-    /// session's connector straight to [`Self::restore_on`].
+    /// session's connector through [`restore_target`] and [`Self::restore_on`].
     fn open_saved(&mut self, record: WorkspaceRecord) -> Result<(), String> {
-        let wanted = workspace::saved_open_wanted(
+        let output = saved_open_target(
             self.config.workspace_open.saved,
             record.output.as_deref(),
             &self.connected_outputs(),
             self.layout.world.focused_output(),
         );
-        self.restore_on(record, wanted.as_deref())
+        self.restore_on(record, output)
     }
 
-    /// Restores `record` onto the connected output named `wanted` (else the focused output).
-    fn restore_on(&mut self, record: WorkspaceRecord, wanted: Option<&str>) -> Result<(), String> {
+    /// Restores `record` onto the model output `output`.
+    fn restore_on(&mut self, record: WorkspaceRecord, output: OutputId) -> Result<(), String> {
         // Every fallible precondition and the spawn plan come first: a failure leaves the model alone.
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let exec_flag = self.config.terminal.exec_flag.clone();
@@ -676,8 +683,6 @@ impl<B: Backend + 'static> CrucibleState<B> {
             &exec_flag,
             Path::is_dir,
         )?;
-        let connected = self.connected_outputs();
-        let output = restore_target(wanted, &connected, self.layout.world.focused_output());
         let mut created = None;
         self.with_model(|w| {
             // Focus the target output, then show the new workspace there.

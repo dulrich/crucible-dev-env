@@ -5,33 +5,22 @@ use crucible_layout::{Rect, World};
 use tracing::debug;
 
 /// The window a process `pid` stands for, over `windows` as `(id, meta.pid, anchor)`: the
-/// `relaunch` matcher ([`relaunch_window_pid`], unchanged) over `pid` and its `ancestors` gives a
-/// `meta.pid`, and the lowest [`WindowId`] with that pid wins.
+/// `relaunch` matcher ([`relaunch_windows`], unchanged) over `pid` and its `ancestors` gives the
+/// windows of one `meta.pid`, and the lowest [`WindowId`] among them wins.
 fn window_for_pid(
     pid: u32,
     ancestors: &[u32],
     windows: &[(WindowId, Option<u32>, Option<ProcAnchor>)],
 ) -> Option<WindowId> {
-    let pairs: Vec<(Option<u32>, Option<ProcAnchor>)> =
-        windows.iter().map(|(_, m, a)| (*m, *a)).collect();
-    let meta_pid = relaunch_window_pid(pid, ancestors, &pairs)?;
-    windows
-        .iter()
-        .filter(|(_, m, _)| *m == Some(meta_pid))
-        .map(|(id, _, _)| *id)
-        .min()
+    relaunch_windows(pid, ancestors, windows).into_iter().next()
 }
 
-/// The workspace `focus-live <name>` switches to: `name` must be a workspace of `world` that is
-/// live (in `live`). A saved-only (or unknown) name is refused; nothing is restored.
-fn live_focus_target(
-    world: &World,
-    live: &[WorkspaceId],
-    name: &str,
-) -> Result<WorkspaceId, String> {
+/// The workspace `focus-live <name>` switches to: `name` must be a workspace of `world` (every
+/// model workspace is live on an output). A saved-only (or unknown) name is refused; nothing is
+/// restored.
+fn live_focus_target(world: &World, name: &str) -> Result<WorkspaceId, String> {
     world
         .workspace_by_name(name)
-        .filter(|ws| live.contains(ws))
         .ok_or_else(|| format!("no live workspace {name}"))
 }
 
@@ -168,8 +157,7 @@ impl<B: Backend + 'static> CrucibleState<B> {
         if let Err(reason) = self.ipc_focus_admitted() {
             return Response::Err(reason);
         }
-        let live: Vec<WorkspaceId> = self.live_workspaces().into_iter().map(|(_, w)| w).collect();
-        let ws = match live_focus_target(&self.layout.world, &live, name) {
+        let ws = match live_focus_target(&self.layout.world, name) {
             Ok(ws) => ws,
             Err(reason) => return Response::Err(reason),
         };
@@ -308,21 +296,15 @@ mod tests {
         w.open_window();
         let empty = w.new_workspace("empty").unwrap();
         w.switch_workspace(main).unwrap();
-        let live = [main, empty];
         let before = w.clone();
         // A name only saved on disk is not in the model: refused, nothing restored.
         assert_eq!(
-            live_focus_target(&w, &live, "saved-only"),
+            live_focus_target(&w, "saved-only"),
             Err("no live workspace saved-only".to_string())
-        );
-        // A model workspace not on any output is not live either.
-        assert_eq!(
-            live_focus_target(&w, &[main], "empty"),
-            Err("no live workspace empty".to_string())
         );
         assert_eq!(w, before);
         // An empty live workspace is a valid target; switching to it leaves no focused window.
-        assert_eq!(live_focus_target(&w, &live, "empty"), Ok(empty));
+        assert_eq!(live_focus_target(&w, "empty"), Ok(empty));
         w.switch_workspace(empty).unwrap();
         assert_eq!(w.focused_window(), None);
     }

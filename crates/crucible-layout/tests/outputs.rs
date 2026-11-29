@@ -244,3 +244,145 @@ fn remove_survivor_is_lowest_id_when_focused_is_removed() {
     assert!(w.output(second).is_some());
     w.check_invariants();
 }
+
+// ---- output geometry: screen order, stepping, neighbours (moved from the compositor's persist) ----
+
+/// A world with one output per rect, returned in id order.
+fn strip_world(rects: &[Rect]) -> (World, Vec<OutputId>) {
+    let mut w = World::new("w0");
+    let mut ids = vec![w.focused_output()];
+    w.set_output_rect(ids[0], rects[0]).unwrap();
+    for (n, r) in rects.iter().enumerate().skip(1) {
+        ids.push(w.add_output(*r, format!("w{n}")).unwrap());
+    }
+    (w, ids)
+}
+
+fn rect(x: i32, y: i32, w: i32, h: i32) -> Rect {
+    Rect::new(x, y, w, h)
+}
+
+fn oid(n: u64) -> OutputId {
+    OutputId::from_raw(n)
+}
+
+#[test]
+fn shifted_output_wraps_both_ways_and_skips_single_output() {
+    let order = [oid(1), oid(2), oid(3)];
+    assert_eq!(World::shifted_output(&order, oid(1), 1), Some(oid(2)));
+    assert_eq!(World::shifted_output(&order, oid(3), 1), Some(oid(1)));
+    assert_eq!(World::shifted_output(&order, oid(1), -1), Some(oid(3)));
+    assert_eq!(World::shifted_output(&order, oid(2), 7), Some(oid(3)));
+    assert_eq!(World::shifted_output(&order, oid(2), -8), Some(oid(3)));
+    // A full lap lands back on the source: no-op.
+    assert_eq!(World::shifted_output(&order, oid(2), 3), None);
+    assert_eq!(World::shifted_output(&[oid(1)], oid(1), 1), None);
+    assert_eq!(World::shifted_output(&order, oid(9), 1), None);
+}
+
+#[test]
+fn shifted_output_is_safe_at_the_i64_extremes() {
+    let order = [oid(1), oid(2), oid(3)];
+    // `i64::MAX` = 1 (mod 3), `i64::MIN` = 1 (mod 3), `i64::MIN + 1` = 2 (mod 3).
+    let at = |from, delta| World::shifted_output(&order, oid(from), delta);
+    assert_eq!(at(2, i64::MAX), Some(oid(3)));
+    assert_eq!(at(2, i64::MIN), Some(oid(3)));
+    assert_eq!(at(2, i64::MIN + 1), Some(oid(1)));
+    assert_eq!(at(3, i64::MAX), Some(oid(1)));
+}
+
+#[test]
+fn spatial_order_sorts_by_origin_with_placeholders_last() {
+    // A reflowed strip: id order 0,1,2 but screen order 2,0,1.
+    let (w, ids) = strip_world(&[
+        rect(1920, 0, 1920, 1080),
+        rect(3840, 0, 1920, 1080),
+        rect(0, 0, 1920, 1080),
+    ]);
+    assert_eq!(w.spatial_order(), [ids[2], ids[0], ids[1]]);
+    // The numeric step follows the screen order.
+    assert_eq!(
+        World::shifted_output(&w.spatial_order(), ids[2], 1),
+        Some(ids[0])
+    );
+    // A placeholder goes after every placed output, placeholders in id order.
+    let (w, ids) = strip_world(&[
+        rect(0, 0, 0, 0),
+        rect(1920, 0, 1920, 1080),
+        rect(0, 0, 1920, 0),
+        rect(0, 0, 1920, 1080),
+    ]);
+    assert_eq!(w.spatial_order(), [ids[3], ids[1], ids[0], ids[2]]);
+    // Ties keep id order.
+    let (w, ids) = strip_world(&[rect(0, 0, 100, 100), rect(0, 0, 100, 100)]);
+    assert_eq!(w.spatial_order(), [ids[0], ids[1]]);
+}
+
+#[test]
+fn neighbour_picks_the_adjacent_output_in_each_direction_without_wrap() {
+    // Two rows: 0 | 1 on top, 2 under 0.
+    let (w, ids) = strip_world(&[
+        rect(0, 0, 1000, 500),
+        rect(1000, 0, 1000, 500),
+        rect(0, 500, 1000, 500),
+    ]);
+    assert_eq!(w.neighbour(ids[0], Right), Some(ids[1]));
+    assert_eq!(w.neighbour(ids[1], Left), Some(ids[0]));
+    assert_eq!(w.neighbour(ids[0], Down), Some(ids[2]));
+    assert_eq!(w.neighbour(ids[2], Up), Some(ids[0]));
+    // No wrap, nothing beyond the edge, unknown source.
+    assert_eq!(w.neighbour(ids[0], Left), None);
+    assert_eq!(w.neighbour(ids[1], Right), None);
+    assert_eq!(w.neighbour(oid(99), Left), None);
+}
+
+#[test]
+fn neighbour_ranks_by_gap_then_perpendicular_offset_then_id() {
+    // Nearer gap beats a smaller offset.
+    let (w, ids) = strip_world(&[
+        rect(2000, 0, 1000, 1000),
+        rect(0, 0, 1000, 1000),
+        rect(1000, 300, 800, 1000),
+    ]);
+    assert_eq!(w.neighbour(ids[0], Left), Some(ids[2]));
+    // Equal gaps: the smaller perpendicular offset wins.
+    let (w, ids) = strip_world(&[
+        rect(2000, 0, 1000, 1000),
+        rect(1000, 400, 1000, 1000),
+        rect(1000, 100, 1000, 1000),
+    ]);
+    assert_eq!(w.neighbour(ids[0], Left), Some(ids[2]));
+    // Equal gap and offset: id order.
+    let (w, ids) = strip_world(&[
+        rect(2000, 0, 1000, 1000),
+        rect(1000, 200, 1000, 1000),
+        rect(1000, -200, 1000, 1000),
+    ]);
+    assert_eq!(w.neighbour(ids[0], Left), Some(ids[1]));
+}
+
+#[test]
+fn neighbour_on_a_top_aligned_mixed_height_strip_has_no_vertical_moves() {
+    let (w, ids) = strip_world(&[rect(0, 0, 2560, 1440), rect(2560, 0, 1920, 1080)]);
+    assert_eq!(w.neighbour(ids[0], Right), Some(ids[1]));
+    assert_eq!(w.neighbour(ids[1], Left), Some(ids[0]));
+    for source in ids {
+        assert_eq!(w.neighbour(source, Up), None);
+        assert_eq!(w.neighbour(source, Down), None);
+    }
+}
+
+#[test]
+fn neighbour_ignores_placeholder_rects() {
+    let (w, ids) = strip_world(&[
+        rect(0, 0, 1000, 500),
+        rect(0, 0, 0, 0),
+        rect(1000, 0, 1000, 500),
+    ]);
+    // The placeholder is never a candidate, and a placeholder source has no neighbours.
+    assert_eq!(w.neighbour(ids[0], Right), Some(ids[2]));
+    assert_eq!(w.neighbour(ids[2], Left), Some(ids[0]));
+    for dir in [Left, Right, Up, Down] {
+        assert_eq!(w.neighbour(ids[1], dir), None);
+    }
+}

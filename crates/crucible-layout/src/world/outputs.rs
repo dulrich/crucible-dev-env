@@ -1,7 +1,7 @@
 //! Output lifecycle: creation, removal (with workspace migration), stored geometry, and focus.
 
 use super::*;
-use crate::{OutputId, geometry::Rect};
+use crate::{Direction, OutputId, geometry::Rect};
 
 impl World {
     /// Adds a new output with `rect`, giving it its own independent initial workspace + empty pane.
@@ -96,6 +96,85 @@ impl World {
         self.focused_output = id;
         Ok(())
     }
+
+    /// The screen order of the outputs: placed outputs sorted by rect origin `(x, y)` (stable, so ties
+    /// keep id order), then placeholder-rect outputs (zero-size: geometry not yet known) in id order.
+    #[must_use]
+    pub fn spatial_order(&self) -> Vec<OutputId> {
+        let mut placed: Vec<(OutputId, Rect)> = self
+            .outputs()
+            .map(|(id, o)| (id, o.rect))
+            .filter(|(_, r)| !is_placeholder(*r))
+            .collect();
+        placed.sort_by_key(|(_, r)| (r.x, r.y));
+        placed
+            .into_iter()
+            .map(|(id, _)| id)
+            .chain(
+                self.outputs()
+                    .filter(|(_, o)| is_placeholder(o.rect))
+                    .map(|(id, _)| id),
+            )
+            .collect()
+    }
+
+    /// The output `delta` steps from `current` in `order` (wraparound). `None` when there is only one
+    /// output, `current` is not in `order`, or the step lands back on `current`. Safe for the full
+    /// `i64` range. Pure: `order` is typically [`World::spatial_order`].
+    #[must_use]
+    pub fn shifted_output(order: &[OutputId], current: OutputId, delta: i64) -> Option<OutputId> {
+        let len = i64::try_from(order.len()).ok()?;
+        if len < 2 {
+            return None;
+        }
+        let at = i64::try_from(order.iter().position(|o| *o == current)?).ok()?;
+        // Reduce the step first: `at + delta` would overflow near `i64::MAX`; both terms are now `< len`.
+        let target = order[usize::try_from((at + delta.rem_euclid(len)).rem_euclid(len)).ok()?];
+        (target != current).then_some(target)
+    }
+
+    /// The output beside `source` in `dir`: one whose rect lies entirely on that side of the source's.
+    /// The nearest gap along the move axis wins, then the smallest perpendicular offset between rect
+    /// origins, then id order. Never wraps; placeholder-rect outputs are neither source nor candidate
+    /// (`None`), and neither is an unknown `source`.
+    #[must_use]
+    pub fn neighbour(&self, source: OutputId, dir: Direction) -> Option<OutputId> {
+        let src = self.output(source)?.rect;
+        if is_placeholder(src) {
+            return None;
+        }
+        let (sx, sy, sw, sh) = (
+            i64::from(src.x),
+            i64::from(src.y),
+            i64::from(src.width),
+            i64::from(src.height),
+        );
+        self.outputs()
+            .filter(|(id, o)| *id != source && !is_placeholder(o.rect))
+            .filter_map(|(id, o)| {
+                let r = o.rect;
+                let (x, y, w, h) = (
+                    i64::from(r.x),
+                    i64::from(r.y),
+                    i64::from(r.width),
+                    i64::from(r.height),
+                );
+                let (gap, offset) = match dir {
+                    Direction::Left => (sx - (x + w), (y - sy).abs()),
+                    Direction::Right => (x - (sx + sw), (y - sy).abs()),
+                    Direction::Up => (sy - (y + h), (x - sx).abs()),
+                    Direction::Down => (y - (sy + sh), (x - sx).abs()),
+                };
+                (gap >= 0).then_some((gap, offset, id))
+            })
+            .min()
+            .map(|(_, _, id)| id)
+    }
+}
+
+/// Whether `rect` is the zero-size placeholder of an output whose geometry is not yet known.
+fn is_placeholder(rect: Rect) -> bool {
+    rect.width <= 0 || rect.height <= 0
 }
 
 #[cfg(test)]

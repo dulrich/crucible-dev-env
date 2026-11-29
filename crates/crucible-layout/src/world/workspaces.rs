@@ -150,7 +150,7 @@ impl World {
         ws: WorkspaceId,
         index: usize,
     ) -> Result<usize, LayoutError> {
-        let owner = self.owner_of(ws)?;
+        let owner = self.output_of_workspace(ws)?;
         let stack = &mut self.outputs.get_mut(&owner).expect("owner output").stack;
         let from = stack.position(&ws).expect("owner holds ws");
         Ok(stack.move_to(from, index).expect("from in range"))
@@ -163,7 +163,7 @@ impl World {
         ws: WorkspaceId,
         delta: i64,
     ) -> Result<usize, LayoutError> {
-        let owner = self.owner_of(ws)?;
+        let owner = self.output_of_workspace(ws)?;
         let stack = &self.outputs[&owner].stack;
         let from = stack.position(&ws).expect("owner holds ws");
         let last = stack.as_slice().len() as i64 - 1;
@@ -179,7 +179,7 @@ impl World {
         ws: WorkspaceId,
         pane: Option<PaneId>,
     ) -> Result<(), LayoutError> {
-        let owner = self.owner_of(ws)?;
+        let owner = self.output_of_workspace(ws)?;
         let found = self
             .outputs
             .get_mut(&owner)
@@ -235,7 +235,7 @@ impl World {
     /// was active, the workspace now at the same index (clamped to the end) becomes active. Focus
     /// follows the active workspace's focused pane.
     pub fn remove_workspace(&mut self, ws: WorkspaceId) -> Result<Vec<WindowId>, LayoutError> {
-        let owner = self.owner_of(ws)?;
+        let owner = self.output_of_workspace(ws)?;
         self.check_not_last(owner)?;
         self.detach_workspace(owner, ws);
         let removed = self.workspaces.remove(&ws).expect("checked");
@@ -277,7 +277,7 @@ impl World {
         output: OutputId,
         index: usize,
     ) -> Result<(), LayoutError> {
-        let source = self.owner_of(ws)?;
+        let source = self.output_of_workspace(ws)?;
         if !self.outputs.contains_key(&output) {
             return Err(LayoutError::UnknownOutput(output));
         }
@@ -294,7 +294,8 @@ impl World {
         self.activate(ws, None)
     }
 
-    fn owner_of(&self, ws: WorkspaceId) -> Result<OutputId, LayoutError> {
+    /// The output whose stack holds `ws`, or [`LayoutError::UnknownWorkspace`].
+    pub fn output_of_workspace(&self, ws: WorkspaceId) -> Result<OutputId, LayoutError> {
         self.outputs
             .values()
             .find(|o| o.workspaces().contains(&ws))

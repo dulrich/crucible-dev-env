@@ -13,16 +13,11 @@ impl<B: Backend + 'static> CrucibleState<B> {
                 .ok_or_else(|| "not a relaunch placeholder".to_string())?;
         let ancestors = crucible_persist::ancestors(proc_root(), peer, ANCESTOR_DEPTH);
         let layout = &self.layout;
-        let windows: Vec<(Option<u32>, Option<ProcAnchor>)> =
-            layout.metas().map(|(_, m)| (m.pid, m.anchor())).collect();
-        let pid = relaunch_window_pid(peer, &ancestors, &windows)
-            .ok_or_else(|| "no placeholder window".to_string())?;
-        let mut ids: Vec<WindowId> = layout
+        let windows: Vec<(WindowId, Option<u32>, Option<ProcAnchor>)> = layout
             .metas()
-            .filter(|(_, m)| m.pid == Some(pid))
-            .map(|(id, _)| id)
+            .map(|(id, m)| (id, m.pid, m.anchor()))
             .collect();
-        ids.sort();
+        let ids = relaunch_windows(peer, &ancestors, &windows);
         // A sibling still queued by a live spawn joins that spawn: no second process. Expired
         // spawns took their queues with their pending entries.
         if let Some(id) = ids

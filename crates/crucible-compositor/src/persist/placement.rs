@@ -269,26 +269,45 @@ pub fn placement_pid(client_pid: Option<u32>, identity: Option<&WindowIdentity>)
     identity.map_or(client_pid, |i| Some(i.spawn_pid))
 }
 
-/// The window pid (`meta.pid`) a `crucible relaunch` peer stands for, over `windows` as
-/// `(meta.pid, anchor)` pairs ([`WindowMeta::anchor`]): first the peer or its nearest ancestor
-/// that is a bound window's [`ProcAnchor::shell_root`] resolves to that window's `meta.pid`, only
-/// then a match of the peer or an ancestor against a `meta.pid`. A shared daemon (an ancestor of
-/// every root) is never a root nor a `meta.pid`, so it never matches.
+/// The ids (sorted) of every window in `windows` (as `(id, meta.pid)`) whose process is exactly `pid`.
 #[must_use]
-pub fn relaunch_window_pid(
+pub fn windows_with_pid(
+    windows: impl IntoIterator<Item = (WindowId, Option<u32>)>,
+    pid: u32,
+) -> Vec<WindowId> {
+    let mut ids: Vec<WindowId> = windows
+        .into_iter()
+        .filter(|(_, m)| *m == Some(pid))
+        .map(|(id, _)| id)
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// The windows (ids, sorted) a `crucible relaunch` peer stands for, over `windows` as
+/// `(id, meta.pid, anchor)` triples ([`WindowMeta::anchor`]): first the peer or its nearest ancestor
+/// that is a bound window's [`ProcAnchor::shell_root`] resolves to that window's `meta.pid`, only
+/// then a match of the peer or an ancestor against a `meta.pid`; the result is every window with
+/// that `meta.pid`. A shared daemon (an ancestor of every root) is never a root nor a `meta.pid`,
+/// so it never matches.
+#[must_use]
+pub fn relaunch_windows(
     peer: u32,
     ancestors: &[u32],
-    windows: &[(Option<u32>, Option<ProcAnchor>)],
-) -> Option<u32> {
+    windows: &[(WindowId, Option<u32>, Option<ProcAnchor>)],
+) -> Vec<WindowId> {
     let root = |a: &Option<ProcAnchor>| a.and_then(ProcAnchor::shell_root);
-    match_pending(peer, ancestors, |p| {
-        windows.iter().any(|(_, a)| root(a) == Some(p))
+    let pid = match_pending(peer, ancestors, |p| {
+        windows.iter().any(|(_, _, a)| root(a) == Some(p))
     })
-    .and_then(|r| windows.iter().find(|(_, a)| root(a) == Some(r))?.0)
+    .and_then(|r| windows.iter().find(|(_, _, a)| root(a) == Some(r))?.1)
     .or_else(|| {
         match_pending(peer, ancestors, |p| {
-            windows.iter().any(|(m, _)| *m == Some(p))
+            windows.iter().any(|(_, m, _)| *m == Some(p))
         })
+    });
+    pid.map_or_else(Vec::new, |pid| {
+        windows_with_pid(windows.iter().map(|(id, m, _)| (*id, *m)), pid)
     })
 }
 
@@ -1086,18 +1105,22 @@ pub(super) mod tests {
     fn relaunch_resolves_each_bound_wrapper_to_its_own_window() {
         let shell = |r| Some(ProcAnchor::Shell(r));
         let term = |p| Some(ProcAnchor::Terminal(p));
+        let w = |n| WindowId::from_raw(n);
         let windows = [
-            (Some(C1), shell(R1)),
-            (Some(C2), shell(R2)),
-            (Some(99), term(99)),
+            (w(1), Some(C1), shell(R1)),
+            (w(2), Some(C2), shell(R2)),
+            (w(3), Some(99), term(99)),
         ];
-        assert_eq!(relaunch_window_pid(R2, &[D, 1], &windows), Some(C2));
-        assert_eq!(relaunch_window_pid(R1, &[D, 1], &windows), Some(C1));
-        assert_eq!(relaunch_window_pid(700, &[R1, D, 1], &windows), Some(C1));
-        assert_eq!(relaunch_window_pid(99, &[1], &windows), Some(99));
-        assert_eq!(relaunch_window_pid(800, &[99, 1], &windows), Some(99));
-        assert_eq!(relaunch_window_pid(D, &[1], &windows), None);
-        assert_eq!(relaunch_window_pid(801, &[D, 1], &windows), None);
+        assert_eq!(relaunch_windows(R2, &[D, 1], &windows), [w(2)]);
+        assert_eq!(relaunch_windows(R1, &[D, 1], &windows), [w(1)]);
+        assert_eq!(relaunch_windows(700, &[R1, D, 1], &windows), [w(1)]);
+        assert_eq!(relaunch_windows(99, &[1], &windows), [w(3)]);
+        assert_eq!(relaunch_windows(800, &[99, 1], &windows), [w(3)]);
+        assert!(relaunch_windows(D, &[1], &windows).is_empty());
+        assert!(relaunch_windows(801, &[D, 1], &windows).is_empty());
+        // Several windows of the matched pid come back sorted.
+        let shared = [(w(9), Some(99), None), (w(4), Some(99), None)];
+        assert_eq!(relaunch_windows(99, &[1], &shared), [w(4), w(9)]);
     }
 }
 

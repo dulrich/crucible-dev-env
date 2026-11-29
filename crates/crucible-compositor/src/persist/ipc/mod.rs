@@ -5,19 +5,17 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crucible_layout::{WindowId, WorkspaceId};
+use crucible_layout::{LayoutError, WindowId, WorkspaceId};
 use crucible_persist::slots::Slots;
 use crucible_persist::{ProcAnchor, WorkspaceRecord, store};
 use tracing::info;
 
 use super::placement::{
-    ANCESTOR_DEPTH, Pending, SlotEntry, Target, placeholder_cmdline, relaunch_window_pid,
-    select_siblings,
+    ANCESTOR_DEPTH, Pending, SlotEntry, Target, placeholder_cmdline, relaunch_windows,
+    select_siblings, windows_with_pid,
 };
 use super::spawn::{DirPolicy, SpawnRequest};
-use super::workspace::{
-    BringOutcome, LiveOpenPlan, bring_outcome, folder_workspace_name, live_open_plan, run_on_target,
-};
+use super::workspace::{folder_workspace_name, live_open, run_on_target};
 use super::{capture_env, close_element, proc_root};
 use crate::input::{ActionError, Origin};
 use crate::ipc::{Reply, Request, Response};
@@ -65,12 +63,7 @@ fn windows_of_pid<'a>(
     metas: impl Iterator<Item = (WindowId, &'a crate::layout::WindowMeta)>,
     pid: u32,
 ) -> Vec<WindowId> {
-    let mut ids: Vec<WindowId> = metas
-        .filter(|(_, m)| m.pid == Some(pid))
-        .map(|(id, _)| id)
-        .collect();
-    ids.sort();
-    ids
+    windows_with_pid(metas.map(|(id, m)| (id, m.pid)), pid)
 }
 
 /// Validates a workspace root: it must be an absolute path to an existing directory.
@@ -235,47 +228,34 @@ impl<B: Backend + 'static> CrucibleState<B> {
         Response::Ok(ids.len().to_string())
     }
 
+    /// Switches to the live workspace `ws`: the model finds its output, focuses it and shows `ws`.
     pub(super) fn switch_to_live(&mut self, ws: WorkspaceId) -> Result<(), String> {
-        let output = self
-            .live_workspaces()
-            .into_iter()
-            .find(|(_, w)| *w == ws)
-            .map(|(o, _)| o)
-            .ok_or_else(|| "workspace has no output".to_string())?;
-        self.with_model(|w| {
-            w.set_focused_output(output)?;
-            w.switch_workspace(ws)
-        })
-        .map_err(|e| e.to_string())
+        self.with_model(|w| w.switch_workspace(ws))
+            .map_err(|e| e.to_string())
     }
 
     /// Opens the live workspace `ws` as `workspace-open { live }` says: jump to its output, or
-    /// bring it onto the focused output (the model move activates it; a refusal jumps instead).
+    /// bring it onto the focused output (the model move activates it; a refusal of the output's
+    /// last workspace, or `ws` already being there, jumps instead).
     fn open_live(&mut self, ws: WorkspaceId) -> Result<(), String> {
-        let owner = self
-            .live_workspaces()
-            .into_iter()
-            .find(|(_, w)| *w == ws)
-            .map(|(o, _)| o);
-        let plan = live_open_plan(
+        let owner = self.layout.world.output_of_workspace(ws).ok();
+        let Some(target) = live_open(
             self.config.workspace_open.live,
             owner,
             self.layout.world.focused_output(),
-        );
-        let LiveOpenPlan::Bring(target) = plan else {
+        ) else {
             return self.switch_to_live(ws);
         };
-        let moved = self.with_model(|w| w.move_workspace_to_output(ws, target));
-        match bring_outcome(&moved) {
-            BringOutcome::Done => Ok(()),
-            BringOutcome::Jump => {
+        match self.with_model(|w| w.move_workspace_to_output(ws, target)) {
+            Ok(()) => Ok(()),
+            Err(LayoutError::LastWorkspace(_) | LayoutError::SameOutput(_)) => {
                 info!(
                     ?ws,
                     "workspace-open bring: not moved; jumping to it instead"
                 );
                 self.switch_to_live(ws)
             }
-            BringOutcome::Failed(err) => Err(err),
+            Err(err) => Err(err.to_string()),
         }
     }
 
