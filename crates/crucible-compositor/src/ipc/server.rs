@@ -20,11 +20,17 @@ use super::{Request, Response};
 /// Longest request line accepted before the connection is dropped.
 const MAX_LINE: usize = 64 * 1024;
 
+/// The directory holding the IPC sockets: `<runtime_dir>/cde`.
+#[must_use]
+pub fn socket_dir(runtime_dir: &Path) -> PathBuf {
+    runtime_dir.join("cde")
+}
+
 /// The IPC socket path for a compositor on Wayland socket `wayland_name`:
 /// `<runtime_dir>/cde/<wayland_name>.sock`.
 #[must_use]
 pub fn socket_path(runtime_dir: &Path, wayland_name: &str) -> PathBuf {
-    runtime_dir.join("cde").join(format!("{wayland_name}.sock"))
+    socket_dir(runtime_dir).join(format!("{wayland_name}.sock"))
 }
 
 /// Binds the listening socket at `path`: creates the parent directory (mode 0700) and replaces a

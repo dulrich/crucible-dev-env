@@ -1,7 +1,7 @@
 //! `crucible url <url>` — the `cde:` scheme handler: focus a window by pid, or a live workspace by
 //! name. Registered as the `x-scheme-handler/cde` handler by the deploy.
 
-use crucible_compositor::ipc::{Request, Response};
+use crucible_compositor::ipc::{Request, Response, parse_pid_value};
 
 use crate::client::{Client, discover_socket_from_env};
 
@@ -38,18 +38,6 @@ fn percent_decode(s: &str) -> Result<String, String> {
         }
     }
     String::from_utf8(out).map_err(|_| format!("percent-decoded value of {s:?} is not UTF-8"))
-}
-
-/// The pid rule of the IPC `parse_pid`: plain decimal digits, a non-zero `u32`.
-fn parse_pid(arg: &str) -> Result<u32, String> {
-    if arg.is_empty() || !arg.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("pid must be decimal digits, got {arg:?}"));
-    }
-    match arg.parse::<u32>() {
-        Ok(0) => Err("pid must be non-zero".to_string()),
-        Ok(n) => Ok(n),
-        Err(_) => Err(format!("pid {arg:?} is out of range")),
-    }
 }
 
 /// Parses a `cde:focus?…` (or `cde://focus?…`) URL.
@@ -89,7 +77,7 @@ pub fn parse(url: &str) -> Result<FocusLink, String> {
         let duplicate = || format!("duplicate parameter {key:?}");
         match key.as_str() {
             "pid" if link.pid.is_some() => return Err(duplicate()),
-            "pid" => link.pid = Some(parse_pid(&value)?),
+            "pid" => link.pid = Some(parse_pid_value(&value)?),
             "workspace" if link.workspace.is_some() => return Err(duplicate()),
             "workspace" => link.workspace = Some(value),
             _ => return Err(format!("unknown parameter {key:?} (pid, workspace)")),
@@ -98,39 +86,32 @@ pub fn parse(url: &str) -> Result<FocusLink, String> {
     Ok(link)
 }
 
-/// What to do after the pid step answered (or failed).
-#[derive(Debug, PartialEq, Eq)]
-pub enum Next {
-    /// Focused; exit 0.
-    Done,
-    /// Fall back to `focus-live <name>`.
-    FocusLive(String),
-    /// Give up with this reason; exit 1.
-    Fail(String),
-}
-
-/// Pure fallback decision over the pid step's result (`Err` is a connection or protocol failure).
-#[must_use]
-pub fn after_pid(result: &Result<Response, String>, workspace: Option<&str>) -> Next {
-    let reason = match result {
-        Ok(Response::Ok(_)) => return Next::Done,
-        Ok(Response::Err(e)) => e.clone(),
-        Err(e) => e.clone(),
-    };
-    match workspace {
-        Some(w) => Next::FocusLive(w.to_string()),
-        None => Next::Fail(reason),
+/// The focus fallback chain, pure over `send`: try the pid (if any), then the workspace (if any).
+/// `Ok` once one step focuses; else the reason, joining both steps' reasons when both ran.
+///
+/// # Errors
+/// `nothing to focus` with neither step, else the failed steps' reasons (`pid N: …; workspace W: …`).
+pub fn focus(
+    link: &FocusLink,
+    mut send: impl FnMut(&Request) -> Result<Response, String>,
+) -> Result<(), String> {
+    let mut reasons = Vec::new();
+    if let Some(pid) = link.pid {
+        match send(&Request::FocusPid(pid)).and_then(Response::into_result) {
+            Ok(_) => return Ok(()),
+            Err(e) => reasons.push(format!("pid {pid}: {e}")),
+        }
     }
-}
-
-/// Pure outcome of the final (workspace) step: `None` is success, `Some` the reason.
-#[must_use]
-pub fn after_live(result: &Result<Response, String>) -> Option<String> {
-    match result {
-        Ok(Response::Ok(_)) => None,
-        Ok(Response::Err(e)) => Some(e.clone()),
-        Err(e) => Some(e.clone()),
+    if let Some(name) = &link.workspace {
+        match send(&Request::FocusLive(name.clone())).and_then(Response::into_result) {
+            Ok(_) => return Ok(()),
+            Err(e) => reasons.push(format!("workspace {name}: {e}")),
+        }
     }
+    if reasons.is_empty() {
+        return Err("nothing to focus".to_string());
+    }
+    Err(reasons.join("; "))
 }
 
 fn send_one(path: &std::path::Path, request: &Request) -> Result<Response, String> {
@@ -139,11 +120,18 @@ fn send_one(path: &std::path::Path, request: &Request) -> Result<Response, Strin
     client.send(request).map_err(|e| e.to_string())
 }
 
-/// Reports a failure on stderr and as a desktop notification when `notify-send` is installed.
+/// Escapes `&`, `<` and `>` for a notification body (`notify-send` renders markup); `&` first.
+fn escape_markup(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Reports a failure on stderr (raw) and as a desktop notification when `notify-send` is installed.
 fn report(reason: &str) {
     eprintln!("crucible url: {reason}");
     let _ = std::process::Command::new("notify-send")
-        .args(["CDE link", reason])
+        .args(["CDE link", &escape_markup(reason)])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -174,25 +162,9 @@ pub fn run(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let mut live = link.workspace.clone();
-    if let Some(pid) = link.pid {
-        let result = send_one(&path, &Request::FocusPid(pid));
-        match after_pid(&result, link.workspace.as_deref()) {
-            Next::Done => return 0,
-            Next::FocusLive(w) => live = Some(w),
-            Next::Fail(reason) => {
-                report(&reason);
-                return 1;
-            }
-        }
-    }
-    let Some(name) = live else {
-        report("nothing to focus");
-        return 1;
-    };
-    match after_live(&send_one(&path, &Request::FocusLive(name))) {
-        None => 0,
-        Some(reason) => {
+    match focus(&link, |req| send_one(&path, req)) {
+        Ok(()) => 0,
+        Err(reason) => {
             report(&reason);
             1
         }
@@ -301,25 +273,89 @@ mod tests {
         }
     }
 
+    fn link(pid: Option<u32>, workspace: Option<&str>) -> FocusLink {
+        FocusLink {
+            pid,
+            workspace: workspace.map(String::from),
+        }
+    }
+
+    /// Runs `focus` against scripted replies per request kind; returns the result and the requests.
+    fn run_chain(
+        link: &FocusLink,
+        pid: Result<Response, String>,
+        live: Result<Response, String>,
+    ) -> (Result<(), String>, Vec<Request>) {
+        let mut sent = Vec::new();
+        let r = focus(link, |req| {
+            sent.push(req.clone());
+            match req {
+                Request::FocusPid(_) => pid.clone(),
+                _ => live.clone(),
+            }
+        });
+        (r, sent)
+    }
+
     #[test]
-    fn fallback_decision() {
+    fn focus_chain_pid_then_workspace() {
         let ok = Ok(Response::Ok("w".into()));
-        let err = Ok(Response::Err("no window for pid 3".into()));
+        let no_pid = Ok(Response::Err("no window for pid 42".into()));
+        let no_ws = Ok(Response::Err("no live workspace w".into()));
         let down = Err("cannot connect".to_string());
-        assert_eq!(after_pid(&ok, Some("w")), Next::Done);
-        assert_eq!(after_pid(&ok, None), Next::Done);
-        assert_eq!(after_pid(&err, Some("w")), Next::FocusLive("w".into()));
-        assert_eq!(after_pid(&down, Some("w")), Next::FocusLive("w".into()));
+        let both = link(Some(42), Some("w"));
+
+        // pid ok: the workspace is never tried.
+        let (r, sent) = run_chain(&both, ok.clone(), no_ws.clone());
+        assert_eq!(r, Ok(()));
+        assert_eq!(sent, [Request::FocusPid(42)]);
+
+        // pid fails (a refusal or a connection failure) -> workspace ok.
+        for fail in [no_pid.clone(), down.clone()] {
+            let (r, sent) = run_chain(&both, fail, ok.clone());
+            assert_eq!(r, Ok(()));
+            assert_eq!(
+                sent,
+                [Request::FocusPid(42), Request::FocusLive("w".into())]
+            );
+        }
+
+        // both fail: one reason carrying both.
+        let (r, _) = run_chain(&both, no_pid.clone(), no_ws.clone());
         assert_eq!(
-            after_pid(&err, None),
-            Next::Fail("no window for pid 3".into())
+            r,
+            Err("pid 42: no window for pid 42; workspace w: no live workspace w".to_string())
         );
-        assert_eq!(after_pid(&down, None), Next::Fail("cannot connect".into()));
-        assert_eq!(after_live(&ok), None);
+        let (r, _) = run_chain(&both, down.clone(), down.clone());
         assert_eq!(
-            after_live(&Ok(Response::Err("no live workspace w".into()))),
-            Some("no live workspace w".into())
+            r,
+            Err("pid 42: cannot connect; workspace w: cannot connect".to_string())
         );
-        assert_eq!(after_live(&down), Some("cannot connect".into()));
+
+        // pid only, fails.
+        let (r, sent) = run_chain(&link(Some(42), None), no_pid, ok.clone());
+        assert_eq!(r, Err("pid 42: no window for pid 42".to_string()));
+        assert_eq!(sent, [Request::FocusPid(42)]);
+
+        // workspace only.
+        let (r, sent) = run_chain(&link(None, Some("w")), ok.clone(), ok);
+        assert_eq!(r, Ok(()));
+        assert_eq!(sent, [Request::FocusLive("w".into())]);
+        let (r, _) = run_chain(&link(None, Some("w")), down.clone(), no_ws);
+        assert_eq!(r, Err("workspace w: no live workspace w".to_string()));
+
+        // neither.
+        let (r, sent) = run_chain(&link(None, None), down.clone(), down);
+        assert_eq!(r, Err("nothing to focus".to_string()));
+        assert!(sent.is_empty());
+    }
+
+    #[test]
+    fn notification_body_escapes_markup() {
+        assert_eq!(escape_markup("plain"), "plain");
+        assert_eq!(
+            escape_markup("workspace <b>&amp; x</b>"),
+            "workspace &lt;b&gt;&amp;amp; x&lt;/b&gt;"
+        );
     }
 }

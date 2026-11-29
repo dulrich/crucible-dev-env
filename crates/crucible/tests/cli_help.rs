@@ -242,14 +242,20 @@ fn url_finds_the_socket_under_xdg_runtime_dir() {
     std::fs::create_dir_all(dir.join("cde")).unwrap();
     let listener = std::os::unix::net::UnixListener::bind(dir.join("cde/cde-test.sock")).unwrap();
     let server = std::thread::spawn(move || {
-        let (s, _) = listener.accept().unwrap();
-        let mut line = String::new();
-        BufReader::new(s.try_clone().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        let mut w = s;
-        writeln!(w, "ok x").unwrap();
-        line
+        // The handler's liveness probe connects and closes first: skip empty connections.
+        loop {
+            let (s, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(s.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            if line.is_empty() {
+                continue;
+            }
+            let mut w = s;
+            writeln!(w, "ok x").unwrap();
+            return line;
+        }
     });
     let out = Command::new(env!("CARGO_BIN_EXE_crucible"))
         .args(["url", "cde:focus?pid=4242"])

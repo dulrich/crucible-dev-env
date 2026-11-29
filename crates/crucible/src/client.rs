@@ -5,7 +5,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crucible_compositor::ipc::{EncodeError, Request, Response, SOCKET_ENV};
+use crucible_compositor::ipc::{EncodeError, Request, Response, SOCKET_ENV, socket_dir};
 
 /// Read timeout so a hung compositor cannot wedge a client.
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -24,15 +24,17 @@ pub fn socket_from_env(value: Option<std::ffi::OsString>) -> Result<PathBuf, Str
 }
 
 /// Picks the socket for `crucible url`, which may run from a desktop launcher without the
-/// session's environment: a non-empty `CDE_SOCKET` wins, else the single `*.sock` entry (file names
-/// in `entries`) of `$XDG_RUNTIME_DIR/cde/`.
+/// session's environment: a non-empty `CDE_SOCKET` wins (no liveness check), else the single *live*
+/// `*.sock` entry (file names in `entries`) of `$XDG_RUNTIME_DIR/cde/`. `is_live` says whether a
+/// socket path accepts connections; stale sockets left by a dead session are skipped.
 ///
 /// # Errors
-/// A message when neither source yields exactly one socket (naming the directory searched).
+/// A message when neither source yields exactly one live socket (naming the directory searched).
 pub fn discover_socket(
     cde_socket: Option<std::ffi::OsString>,
     runtime_dir: Option<std::ffi::OsString>,
     entries: &[std::ffi::OsString],
+    is_live: impl Fn(&Path) -> bool,
 ) -> Result<PathBuf, String> {
     if let Some(v) = cde_socket.filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(v));
@@ -40,14 +42,21 @@ pub fn discover_socket(
     let runtime = runtime_dir
         .filter(|v| !v.is_empty())
         .ok_or_else(|| format!("neither {SOCKET_ENV} nor XDG_RUNTIME_DIR is set"))?;
-    let dir = Path::new(&runtime).join("cde");
+    let dir = socket_dir(Path::new(&runtime));
     let socks: Vec<_> = entries
         .iter()
         .filter(|e| Path::new(e).extension().is_some_and(|x| x == "sock"))
+        .map(|e| dir.join(e))
         .collect();
-    match socks.as_slice() {
-        [one] => Ok(dir.join(one)),
-        [] => Err(format!("no CDE socket (*.sock) in {}", dir.display())),
+    let mut live: Vec<PathBuf> = socks.iter().filter(|p| is_live(p)).cloned().collect();
+    match live.len() {
+        1 => Ok(live.remove(0)),
+        0 if socks.is_empty() => Err(format!("no CDE socket (*.sock) in {}", dir.display())),
+        0 => Err(format!(
+            "no live CDE socket in {} ({} stale)",
+            dir.display(),
+            socks.len()
+        )),
         _ => Err(format!(
             "several CDE sockets in {}; set {SOCKET_ENV} to pick one",
             dir.display()
@@ -55,7 +64,8 @@ pub fn discover_socket(
     }
 }
 
-/// [`discover_socket`] over the real environment and `$XDG_RUNTIME_DIR/cde/` listing.
+/// [`discover_socket`] over the real environment and `$XDG_RUNTIME_DIR/cde/` listing; a socket is
+/// live when connecting to it succeeds (the staleness rule of `bind_socket`).
 ///
 /// # Errors
 /// As [`discover_socket`].
@@ -63,10 +73,12 @@ pub fn discover_socket_from_env() -> Result<PathBuf, String> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR");
     let entries: Vec<std::ffi::OsString> = runtime
         .as_ref()
-        .and_then(|r| std::fs::read_dir(Path::new(r).join("cde")).ok())
+        .and_then(|r| std::fs::read_dir(socket_dir(Path::new(r))).ok())
         .map(|rd| rd.flatten().map(|e| e.file_name()).collect())
         .unwrap_or_default();
-    discover_socket(std::env::var_os(SOCKET_ENV), runtime, &entries)
+    discover_socket(std::env::var_os(SOCKET_ENV), runtime, &entries, |p| {
+        UnixStream::connect(p).is_ok()
+    })
 }
 
 /// A connected IPC client; one connection may carry several requests.
@@ -169,28 +181,64 @@ mod tests {
     use std::os::unix::net::UnixListener;
 
     #[test]
-    fn discovery_prefers_env_then_the_single_socket() {
+    fn discovery_prefers_env_then_the_single_live_socket() {
         let os = |s: &str| OsString::from(s);
         let one = [os("cde-1.sock"), os("note.txt")];
+        let live = |_: &Path| true;
         assert_eq!(
-            discover_socket(Some(os("/x.sock")), Some(os("/run/u")), &[]).unwrap(),
+            discover_socket(Some(os("/x.sock")), Some(os("/run/u")), &[], |_| false).unwrap(),
             PathBuf::from("/x.sock")
         );
         // An empty CDE_SOCKET falls through to discovery.
         assert_eq!(
-            discover_socket(Some(os("")), Some(os("/run/u")), &one).unwrap(),
+            discover_socket(Some(os("")), Some(os("/run/u")), &one, live).unwrap(),
             PathBuf::from("/run/u/cde/cde-1.sock")
         );
         assert_eq!(
-            discover_socket(None, Some(os("/run/u")), &one).unwrap(),
+            discover_socket(None, Some(os("/run/u")), &one, live).unwrap(),
             PathBuf::from("/run/u/cde/cde-1.sock")
         );
-        let none = discover_socket(None, Some(os("/run/u")), &[os("x.txt")]).unwrap_err();
+        let none = discover_socket(None, Some(os("/run/u")), &[os("x.txt")], live).unwrap_err();
         assert!(none.contains("/run/u/cde"), "{none}");
-        let two =
-            discover_socket(None, Some(os("/run/u")), &[os("a.sock"), os("b.sock")]).unwrap_err();
-        assert!(two.contains("/run/u/cde"), "{two}");
-        assert!(discover_socket(None, None, &[]).is_err());
+        let two = discover_socket(
+            None,
+            Some(os("/run/u")),
+            &[os("a.sock"), os("b.sock")],
+            live,
+        )
+        .unwrap_err();
+        assert!(
+            two.contains("several") && two.contains("/run/u/cde"),
+            "{two}"
+        );
+        assert!(discover_socket(None, None, &[], live).is_err());
+    }
+
+    #[test]
+    fn a_stale_socket_beside_a_live_one_is_skipped() {
+        let os = |s: &str| OsString::from(s);
+        let entries = [os("wayland-0.sock"), os("wayland-1.sock")];
+        let only_1 = |p: &Path| p.ends_with("wayland-1.sock");
+        assert_eq!(
+            discover_socket(None, Some(os("/run/u")), &entries, only_1).unwrap(),
+            PathBuf::from("/run/u/cde/wayland-1.sock")
+        );
+    }
+
+    #[test]
+    fn only_stale_sockets_give_the_none_error() {
+        let os = |s: &str| OsString::from(s);
+        let err = discover_socket(
+            None,
+            Some(os("/run/u")),
+            &[os("a.sock"), os("b.sock")],
+            |_| false,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("no live CDE socket") && err.contains("/run/u/cde"),
+            "{err}"
+        );
     }
 
     #[test]

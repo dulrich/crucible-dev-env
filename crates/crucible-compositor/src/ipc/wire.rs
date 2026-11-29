@@ -61,17 +61,32 @@ pub enum Request {
     Outputs,
 }
 
-/// Parses the pid argument of `close-pid`: plain decimal digits, a non-zero `u32`.
+/// The pid rule shared by the wire and the `cde:` URL handler: plain decimal digits, a non-zero
+/// `u32`.
+///
+/// # Errors
+/// A reason naming the rule that failed (not decimal digits, zero, or out of range).
+pub fn parse_pid_value(arg: &str) -> Result<u32, String> {
+    if arg.is_empty() || !arg.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("pid must be decimal digits, got {arg:?}"));
+    }
+    match arg.parse::<u32>() {
+        Ok(0) => Err("pid must be non-zero".to_string()),
+        Ok(n) => Ok(n),
+        Err(_) => Err(format!("pid {arg:?} is out of range")),
+    }
+}
+
+/// Parses the pid argument of `close-pid` and its siblings, with verb-prefixed messages.
 fn parse_pid(verb: &str, arg: Option<&str>) -> Result<u32, String> {
     let arg = arg.ok_or_else(|| format!("{verb} needs an argument"))?;
     if arg.is_empty() || !arg.bytes().all(|b| b.is_ascii_digit()) {
         return Err(format!("{verb} needs a decimal pid, got {arg:?}"));
     }
-    match arg.parse::<u32>() {
-        Ok(0) => Err(format!("{verb} needs a non-zero pid")),
-        Ok(n) => Ok(n),
-        Err(_) => Err(format!("{verb} pid {arg:?} is out of range")),
-    }
+    parse_pid_value(arg).map_err(|_| match arg.parse::<u32>() {
+        Ok(_) => format!("{verb} needs a non-zero pid"),
+        Err(_) => format!("{verb} pid {arg:?} is out of range"),
+    })
 }
 
 impl Request {
@@ -159,10 +174,11 @@ impl Request {
         }
     }
 
-    /// Formats the request as one wire line (no trailing newline). Paths must be UTF-8 (lossy
-    /// otherwise), except a set root, which is checked.
+    /// Formats the request as one wire line (no trailing newline). Every path must be UTF-8.
     ///
     /// # Errors
+    /// [`EncodeError::Path`] for an `OpenFolder` or `Capture` path that is not valid UTF-8 (it
+    /// would encode lossily).
     /// [`EncodeError::Root`] for a `SetRoot(Some(p))` the wire cannot carry losslessly: `p` must be
     /// an absolute, valid-UTF-8 path. Any other form would encode as the bare `root -` clear
     /// sentinel (`-`) or as a different, lossy path, so it is refused rather than rewritten.
@@ -171,6 +187,18 @@ impl Request {
             if !p.is_absolute() || p.to_str().is_none() {
                 return Err(EncodeError::Root(p.clone()));
             }
+        }
+        let lossless = |verb, p: &PathBuf| match p.to_str() {
+            Some(_) => Ok(()),
+            None => Err(EncodeError::Path {
+                verb,
+                path: p.clone(),
+            }),
+        };
+        match self {
+            Request::OpenFolder(p) => lossless("open-folder", p)?,
+            Request::Capture(p) => lossless("capture", p)?,
+            _ => {}
         }
         Ok(self.to_line_unchecked())
     }
@@ -206,6 +234,13 @@ impl Request {
 pub enum EncodeError {
     /// A `root` to set that is not an absolute, valid-UTF-8 path.
     Root(PathBuf),
+    /// An `open-folder` or `capture` path that is not valid UTF-8 (`verb` names the request).
+    Path {
+        /// The wire verb of the refused request.
+        verb: &'static str,
+        /// The path that cannot be carried losslessly.
+        path: PathBuf,
+    },
 }
 
 impl std::fmt::Display for EncodeError {
@@ -215,6 +250,11 @@ impl std::fmt::Display for EncodeError {
                 f,
                 "cannot set root {}: it must be an absolute UTF-8 path",
                 p.display()
+            ),
+            EncodeError::Path { verb, path } => write!(
+                f,
+                "cannot send {verb} {}: the path must be valid UTF-8",
+                path.display()
             ),
         }
     }
@@ -233,6 +273,17 @@ pub enum Response {
 }
 
 impl Response {
+    /// The payload of `ok`, or the reason of `err`.
+    ///
+    /// # Errors
+    /// The reason of a [`Response::Err`].
+    pub fn into_result(self) -> Result<String, String> {
+        match self {
+            Response::Ok(p) => Ok(p),
+            Response::Err(e) => Err(e),
+        }
+    }
+
     /// Formats the response as one wire line (no trailing newline).
     #[must_use]
     pub fn to_line(&self) -> String {
@@ -291,6 +342,42 @@ mod tests {
         for r in reqs {
             assert_eq!(Request::parse(&r.to_line().unwrap()), Ok(r.clone()));
         }
+    }
+
+    #[test]
+    fn paths_round_trip_and_non_utf8_is_refused() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/\xff".to_vec()));
+        for (req, verb) in [
+            (Request::OpenFolder(bad.clone()), "open-folder"),
+            (Request::Capture(bad.clone()), "capture"),
+        ] {
+            let err = req.to_line().unwrap_err();
+            assert_eq!(
+                err,
+                EncodeError::Path {
+                    verb,
+                    path: bad.clone()
+                }
+            );
+            assert!(err.to_string().contains(verb), "{err}");
+        }
+        for req in [
+            Request::OpenFolder(PathBuf::from("/tmp/é:1")),
+            Request::Capture(PathBuf::from("/tmp/é:1.png")),
+        ] {
+            assert_eq!(Request::parse(&req.to_line().unwrap()), Ok(req.clone()));
+        }
+    }
+
+    #[test]
+    fn response_into_result_and_pid_value() {
+        assert_eq!(Response::Ok("x".into()).into_result(), Ok("x".into()));
+        assert_eq!(Response::Err("e".into()).into_result(), Err("e".into()));
+        assert_eq!(parse_pid_value("42"), Ok(42));
+        assert!(parse_pid_value("0").is_err());
+        assert!(parse_pid_value("+5").is_err());
+        assert!(parse_pid_value("4294967296").is_err());
     }
 
     /// Every encodable `SetRoot` (none, or an absolute UTF-8 path) round-trips exactly.

@@ -1,6 +1,7 @@
 //! Tests for the picker overlay.
 
 use super::*;
+use crucible_compositor::ipc::Response;
 
 fn cand(kind: CandidateKind, name: &str, path: Option<&str>) -> Candidate {
     Candidate {
@@ -240,6 +241,26 @@ fn backspace_edits_and_resets_selection() {
     p.step(Key::Backspace);
     p.step(Key::Backspace);
     assert_eq!(p.query(), "");
+}
+
+/// A non-UTF-8 folder the wire refuses is shown in the status line, exactly as a compositor `err`.
+#[test]
+fn unencodable_open_folder_surfaces_in_the_status_line() {
+    use crate::client::ClientError;
+    use crate::overlay::error_reply;
+    use std::os::unix::ffi::OsStringExt;
+    let bad = PathBuf::from(std::ffi::OsString::from_vec(b"/home/u/\xff".to_vec()));
+    let err = Request::OpenFolder(bad).to_line().unwrap_err();
+    let mut p = sample();
+    assert_eq!(
+        p.on_response(&error_reply(&ClientError::Unencodable(err))),
+        Outcome::Continue
+    );
+    let status = p.status().expect("a status line");
+    assert!(
+        status.contains("open-folder") && status.contains("UTF-8"),
+        "{status}"
+    );
 }
 
 #[test]

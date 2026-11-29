@@ -55,5 +55,5 @@ pub use payload::{
     Candidate, CandidateKind, OutputInfo, format_bindings, format_candidates, format_outputs,
     parse_bindings, parse_candidates, parse_outputs,
 };
-pub use server::{Outbox, Reply, Ticket, bind_socket, socket_path, take_lines};
-pub use wire::{EncodeError, Request, Response, decode_field, encode_field};
+pub use server::{Outbox, Reply, Ticket, bind_socket, socket_dir, socket_path, take_lines};
+pub use wire::{EncodeError, Request, Response, decode_field, encode_field, parse_pid_value};

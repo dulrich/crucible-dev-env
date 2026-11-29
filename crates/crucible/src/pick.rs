@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crucible_compositor::ipc::{Candidate, CandidateKind, Request, Response, parse_candidates};
+use crucible_compositor::ipc::{Candidate, CandidateKind, Request, parse_candidates};
 use crucible_persist::PickTarget;
 
 use crate::cli::{Parsed, help_requested};
@@ -405,10 +405,12 @@ pub fn run(args: &[String]) -> i32 {
 
 fn fetch_candidates(client: &mut Client) -> Result<Vec<Candidate>, String> {
     match client.send(&Request::Candidates) {
-        Ok(Response::Ok(payload)) => {
+        Ok(resp) => {
+            let payload = resp
+                .into_result()
+                .map_err(|r| format!("compositor refused: {r}"))?;
             parse_candidates(&payload).ok_or_else(|| "malformed candidates response".to_string())
         }
-        Ok(Response::Err(r)) => Err(format!("compositor refused: {r}")),
         Err(e @ ClientError::BadResponse(_)) => Err(e.to_string()),
         Err(e) => Err(format!("candidates request failed: {e}")),
     }
