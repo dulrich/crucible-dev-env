@@ -1,0 +1,14 @@
+libEGL warning: failed to open /dev/dri/renderD128: Permission denied
+
+libEGL warning: failed to open /dev/dri/renderD128: Permission denied
+
+tier1 ok
+tier2 ok (client ext: EGL_EXT_device_base EGL_EXT_device_enumeration EGL_EXT_device_query EGL_EXT_platform_base EGL_KHR_client_get_all_proc_addresses EGL_EXT_client_extensions EGL_KHR_debug EGL_EXT_platform_device EGL_EXT_explicit_device EGL_EXT_platform_wayland EGL_KHR_platform_wayland EGL_EXT_platform_x11 EGL_KHR_platform_x11 EGL_EXT_platform_xcb EGL_MESA_platform_gbm EGL_KHR_platform_gbm EGL_MESA_platform_surfaceless)
+devices: 2
+  dev0 software=0 init=0 egl=0.0 context=none ext=EGL_EXT_device_drm EGL_EXT_device_drm_render_node
+  dev1 software=1 init=1 egl=1.5 context=ok ext=EGL_MESA_device_software EGL_EXT_device_drm_render_node
+exit=0
+tier1 ok
+tier2 FAIL (client ext: )
+tier3 skip: no device enumeration
+novendor_exit=1
