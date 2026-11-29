@@ -64,23 +64,14 @@ pub(super) enum SwitchHover {
     Absorb,
 }
 
-/// [`switch_hover_action`] under an IPC focus request (`absorbing`): a pending refocus, or a
-/// wait that would refocus on a later re-layout, is absorbed instead. Outside one it is unchanged.
-#[must_use]
-pub(super) fn absorb_switch_hover(action: SwitchHover, absorbing: bool) -> SwitchHover {
-    match action {
-        SwitchHover::Refocus | SwitchHover::Wait if absorbing => SwitchHover::Absorb,
-        other => other,
-    }
-}
-
 /// Whether a workspace switch on the output under the pointer refocuses the pane under it.
 ///
 /// `seen` is the workspace last recorded under the pointer, `shown` the one shown there now
 /// (`None` off every output). Without this, focus-follows-mouse lags a switch until the next
 /// pointer motion. The first observation (`seen` is `None`), no change, the pointer off every
 /// output, the option off or a locked session settle without moving focus; a mapped overlay or a
-/// pointer grab (header drag) waits.
+/// pointer grab (header drag) waits. Under an IPC focus request (`absorbing`) a pending refocus,
+/// or a wait that would refocus on a later re-layout, is absorbed instead.
 #[must_use]
 pub(super) fn switch_hover_action<W: PartialEq, O>(
     seen: Option<&W>,
@@ -88,6 +79,7 @@ pub(super) fn switch_hover_action<W: PartialEq, O>(
     enabled: bool,
     mode: &InputMode<O>,
     grabbed: bool,
+    absorbing: bool,
 ) -> SwitchHover {
     match (seen, shown) {
         (Some(a), Some(b)) if a != b => {}
@@ -95,6 +87,8 @@ pub(super) fn switch_hover_action<W: PartialEq, O>(
     }
     if !enabled || mode.is_locked() {
         SwitchHover::Settle
+    } else if absorbing {
+        SwitchHover::Absorb
     } else if mode.is_modal() || grabbed {
         SwitchHover::Wait
     } else {
@@ -113,38 +107,65 @@ mod hover_tests {
         const N: InputMode<()> = InputMode::Normal;
         // A real switch with nothing in the way refocuses.
         assert_eq!(
-            act(Some(&1), Some(&2), true, &N, false),
+            act(Some(&1), Some(&2), true, &N, false, false),
             SwitchHover::Refocus
         );
         // No change, the first observation, or the pointer off every output: settle.
         assert_eq!(
-            act(Some(&1), Some(&1), true, &N, false),
+            act(Some(&1), Some(&1), true, &N, false, false),
             SwitchHover::Settle
         );
-        assert_eq!(act(None, Some(&2), true, &N, false), SwitchHover::Settle);
         assert_eq!(
-            act(Some(&1), None::<&i32>, true, &N, false),
+            act(None, Some(&2), true, &N, false, false),
+            SwitchHover::Settle
+        );
+        assert_eq!(
+            act(Some(&1), None::<&i32>, true, &N, false, false),
             SwitchHover::Settle
         );
         // Option off or locked: settle (no retry later).
         assert_eq!(
-            act(Some(&1), Some(&2), false, &N, false),
+            act(Some(&1), Some(&2), false, &N, false, false),
             SwitchHover::Settle
         );
         assert_eq!(
-            act(Some(&1), Some(&2), true, &InputMode::<()>::Locked, false),
+            act(
+                Some(&1),
+                Some(&2),
+                true,
+                &InputMode::<()>::Locked,
+                false,
+                false
+            ),
             SwitchHover::Settle
         );
         // An overlay (picker pick) or a header drag: wait and retry.
         assert_eq!(
-            act(Some(&1), Some(&2), true, &InputMode::Overlay(()), false),
+            act(
+                Some(&1),
+                Some(&2),
+                true,
+                &InputMode::Overlay(()),
+                false,
+                false
+            ),
             SwitchHover::Wait
         );
         assert_eq!(
-            act(Some(&1), Some(&2), true, &InputMode::<()>::Snip, false),
+            act(
+                Some(&1),
+                Some(&2),
+                true,
+                &InputMode::<()>::Snip,
+                false,
+                false
+            ),
             SwitchHover::Wait
         );
-        assert_eq!(act(Some(&1), Some(&2), true, &N, true), SwitchHover::Wait);
+        assert_eq!(
+            act(Some(&1), Some(&2), true, &N, true, false),
+            SwitchHover::Wait
+        );
     }
 
     /// An IPC focus request: the pointer over another pane on the destination workspace does not
@@ -153,15 +174,29 @@ mod hover_tests {
     #[test]
     fn an_ipc_focus_request_absorbs_the_switch_refocus() {
         use super::InputMode;
-        use super::{SwitchHover, absorb_switch_hover as absorb, switch_hover_action as act};
+        use super::{SwitchHover, switch_hover_action as act};
         const N: InputMode<()> = InputMode::Normal;
-        let switched = act(Some(&1), Some(&2), true, &N, false);
-        assert_eq!(switched, SwitchHover::Refocus);
-        assert_eq!(absorb(switched, true), SwitchHover::Absorb);
-        assert_eq!(absorb(switched, false), SwitchHover::Refocus);
-        assert_eq!(absorb(SwitchHover::Wait, true), SwitchHover::Absorb);
-        assert_eq!(absorb(SwitchHover::Wait, false), SwitchHover::Wait);
-        assert_eq!(absorb(SwitchHover::Settle, true), SwitchHover::Settle);
+        let free = |absorbing| act(Some(&1), Some(&2), true, &N, false, absorbing);
+        assert_eq!(free(false), SwitchHover::Refocus);
+        assert_eq!(free(true), SwitchHover::Absorb);
+        // A deferred wait (grab) is absorbed too; without a request it stays a wait.
+        assert_eq!(
+            act(Some(&1), Some(&2), true, &N, true, false),
+            SwitchHover::Wait
+        );
+        assert_eq!(
+            act(Some(&1), Some(&2), true, &N, true, true),
+            SwitchHover::Absorb
+        );
+        // A settle stays a settle under a request.
+        assert_eq!(
+            act(Some(&1), Some(&1), true, &N, false, true),
+            SwitchHover::Settle
+        );
+        assert_eq!(
+            act(Some(&1), Some(&2), false, &N, false, true),
+            SwitchHover::Settle
+        );
     }
 
     #[test]

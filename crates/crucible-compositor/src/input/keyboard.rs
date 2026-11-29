@@ -131,7 +131,6 @@ impl<B: Backend + 'static> CrucibleState<B> {
         // Per-device remapping (`input-device`), before chord resolution and the seat; never in
         // greeter mode (the greeter loads no user config and owns its wake-key path).
         if !mode.is_greeter()
-            && self.greeter.is_none()
             && let Some(code) = backend_to_evdev(keycode.raw())
         {
             let device = evt.device();
@@ -148,7 +147,7 @@ impl<B: Backend + 'static> CrucibleState<B> {
                 crucible_keys::RemapOutcome::Swallow => return,
                 crucible_keys::RemapOutcome::Action(action) => {
                     // Gated by `admit` like a chord; refused or not, the key is swallowed.
-                    let _ = self.handle_key_action(action, super::Origin::Chord);
+                    let _ = self.handle_key_action(action, super::Origin::Remap);
                     return;
                 }
             }

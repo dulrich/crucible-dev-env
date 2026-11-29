@@ -143,9 +143,9 @@ fn remap_at_effective_origin(state: &mut CrucibleState<WinitData>, output: &Outp
 /// pumping [`WinitEvent`]s, compositing the mapped surfaces and cursor, dispatching the event loop,
 /// sending frame callbacks, and flushing clients.
 ///
-/// Returns once the window is closed or a fatal error occurs.
-pub fn run_winit() {
-    run_winit_mode(None);
+/// Returns the process exit status once the window is closed (0) or a fatal error occurs (1).
+pub fn run_winit() -> i32 {
+    run_winit_mode(None)
 }
 
 /// [`run_winit`], optionally in greeter mode (`crucible greeter --winit`); returns the process
@@ -162,6 +162,15 @@ pub fn run_winit_mode(greeter: Option<crate::greeter::GreeterSetup>) -> i32 {
         }
     };
     let display: Display<CrucibleState<WinitData>> = Display::new().unwrap();
+    // Bind the Wayland socket before any backend initialises: a failure exits cleanly, with no
+    // window opened and no session taken.
+    let socket = match crate::state::bind_wayland_socket() {
+        Ok(socket) => socket,
+        Err(err) => {
+            error!("cannot create the Wayland socket: {err}");
+            return 1;
+        }
+    };
     let mut display_handle = display.handle();
 
     let (mut backend, mut winit) = match winit::init::<GlesRenderer>() {
@@ -249,7 +258,7 @@ pub fn run_winit_mode(greeter: Option<crate::greeter::GreeterSetup>) -> i32 {
         display,
         event_loop.handle(),
         data,
-        true,
+        Some(socket),
         &startup_config.keyboard,
         greeter.is_some(),
     );

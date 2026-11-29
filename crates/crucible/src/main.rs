@@ -107,8 +107,8 @@ fn main() {
         .init();
 
     match args.get(1).map(String::as_str) {
-        Some("--winit") => crucible_compositor::winit::run_winit(),
-        Some("--tty-udev") => crucible_compositor::udev::run_udev(),
+        Some("--winit") => std::process::exit(crucible_compositor::winit::run_winit()),
+        Some("--tty-udev") => std::process::exit(crucible_compositor::udev::run_udev()),
         _ => {
             println!(
                 "{} {} — {}",

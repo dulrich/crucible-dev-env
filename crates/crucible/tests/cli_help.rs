@@ -285,3 +285,64 @@ fn url_help_and_malformed_url() {
         .expect("spawn crucible");
     assert_eq!(out.status.code(), Some(2), "{out:?}");
 }
+
+/// L1: a Wayland socket that cannot be bound is a clean startup error (exit 1 with the socket
+/// diagnostic), raised before any backend initialises. `WAYLAND_DISPLAY`/`DISPLAY` are removed so a
+/// wrong ordering fails the assertions instead of opening a window.
+#[test]
+fn winit_exits_1_with_a_diagnostic_when_the_wayland_socket_cannot_be_bound() {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir = std::env::temp_dir().join(format!("cde-sock-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_crucible"))
+        .arg("--winit")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DISPLAY")
+        .env("XDG_RUNTIME_DIR", dir.join("no-such-runtime-dir"))
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (mut out, mut err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let out_reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = out.read_to_string(&mut s);
+        s
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = err.read_to_string(&mut s);
+        s
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let output = format!(
+        "{}{}",
+        out_reader.join().unwrap(),
+        err_reader.join().unwrap()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    let status = status.unwrap_or_else(|| panic!("--winit hung (killed after 20 s): {output}"));
+    assert_eq!(status.code(), Some(1), "{output}");
+    assert!(
+        output.contains("cannot create the Wayland socket"),
+        "missing the socket diagnostic: {output}"
+    );
+}

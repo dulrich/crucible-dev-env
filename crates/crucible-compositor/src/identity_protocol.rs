@@ -86,12 +86,7 @@ impl<B: Backend + 'static> Dispatch<CrucibleWindowIdentityManagerV1, ()> for Cru
             } => {
                 let obj = data_init.init(id, ());
                 let has_role = get_role(&surface).is_some();
-                let peer = client.get_credentials(dh).ok().and_then(|c| {
-                    Some(crate::persist::identity::Peer {
-                        pid: u32::try_from(c.pid).ok()?,
-                        uid: c.uid,
-                    })
-                });
+                let peer = crate::persist::identity::peer_credentials(dh, client);
                 match state.bind_surface_identity(&surface, has_role, &grant, root_pid, peer) {
                     Ok(window_id) => obj.bound(window_id),
                     Err(reason) => {

@@ -478,8 +478,7 @@ impl<B: Backend + 'static> CrucibleState<B> {
     ) -> Option<u32> {
         use smithay::reexports::wayland_server::Resource;
         let client = surface.client()?;
-        let creds = client.get_credentials(&self.display_handle).ok()?;
-        u32::try_from(creds.pid).ok()
+        crate::persist::identity::peer_credentials(&self.display_handle, &client).map(|p| p.pid)
     }
 
     /// Maps a new toplevel (xdg or X11 managed) from client `pid`: into its pending restore

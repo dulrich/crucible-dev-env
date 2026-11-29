@@ -1,5 +1,5 @@
 //! The generated swaylock config for the `lock` block: a pure generator ([`swaylock_config`]), the
-//! path resolution, the argument rule for the `lock` action ([`locker_args`]) and the I/O edge
+//! path resolution, the argument rule for the `lock` action ([`insert_fragment`]) and the I/O edge
 //! ([`write_swaylock_config`]).
 //!
 //! With `lock { .. }` set, every config apply (and every `lock` action, so a `user` background
@@ -236,13 +236,7 @@ fn write_file(path: &Path, text: &str) -> io::Result<bool> {
 
 /// The locker arguments: `words` unchanged, except that with a generated `fragment` and a
 /// program whose basename is exactly `swaylock` and no `-C`/`--config`/`--config=…` among
-/// `words`, `-C <fragment>` is inserted first. **Pure.**
-#[must_use]
-pub fn locker_args(program: &str, words: &[&str], fragment: Option<&Path>) -> Vec<OsString> {
-    insert_fragment(program, words, fragment).0
-}
-
-/// [`locker_args`] plus whether `-C <fragment>` was actually inserted. **Pure.**
+/// `words`, `-C <fragment>` is inserted first; plus whether it was actually inserted. **Pure.**
 #[must_use]
 pub fn insert_fragment(
     program: &str,
@@ -389,7 +383,7 @@ mod tests {
         assert!(!glass_launch_eligible(g, Some(&frag(true)), false));
         // Not a glass block.
         assert!(!glass_launch_eligible(plain, Some(&frag(true)), true));
-        // The insertion report follows `locker_args`.
+        // The insertion report follows the argument rule.
         let f = Path::new("/c/cde/swaylock/config");
         assert!(insert_fragment("swaylock", &["-f"], Some(f)).1);
         for (program, words) in [
@@ -487,6 +481,7 @@ mod tests {
     fn dash_c_goes_only_to_a_plain_swaylock() {
         let f = Path::new("/c/cde/swaylock/config");
         let os = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
+        let locker_args = |p: &str, w: &[&str], f: Option<&Path>| insert_fragment(p, w, f).0;
         assert_eq!(
             locker_args("swaylock", &["-f"], Some(f)),
             os(&["-C", "/c/cde/swaylock/config", "-f"])

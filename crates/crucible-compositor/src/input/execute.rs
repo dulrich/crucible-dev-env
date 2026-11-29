@@ -27,6 +27,9 @@ const RESIZE_DELTA: f64 = 0.05;
 pub(crate) enum Origin {
     /// A keyboard chord.
     Chord,
+    /// A per-device key-remap action (`input-device`); gated and closing the overlay exactly like
+    /// a [`Origin::Chord`] (plan 51's chord-path admission).
+    Remap,
     /// An IPC `exec` request (the `crucible keys` overlay, the launcher, `crucible msg`).
     Ipc,
 }
@@ -80,7 +83,9 @@ pub(crate) fn admit<O>(mode: &InputMode<O>, action: &Action) -> Result<(), Actio
 #[must_use]
 pub(crate) fn closes_overlay(origin: Origin, overlay_mapped: bool, action: &Action) -> bool {
     match origin {
-        Origin::Chord => chord_closes_overlay(&overlay_mode(overlay_mapped), action),
+        Origin::Chord | Origin::Remap => {
+            chord_closes_overlay(&overlay_mode(overlay_mapped), action)
+        }
         Origin::Ipc => {
             overlay_mapped
                 && !matches!(
@@ -519,6 +524,25 @@ mod tests {
                 chord_closes_overlay(&overlay_mode(true), &action),
                 "{action}"
             );
+        }
+    }
+
+    #[test]
+    fn remap_origin_closes_the_overlay_exactly_like_a_chord() {
+        for action in [
+            Action::Slot(7),
+            Action::OpenPicker,
+            Action::VtSwitch(2),
+            Action::RunTerminal,
+            Action::Run("firefox".into()),
+        ] {
+            for mapped in [true, false] {
+                assert_eq!(
+                    closes_overlay(Origin::Remap, mapped, &action),
+                    closes_overlay(Origin::Chord, mapped, &action),
+                    "{action} (overlay {mapped})"
+                );
+            }
         }
     }
 

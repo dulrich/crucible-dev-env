@@ -23,7 +23,7 @@
 //!   clock) — barriers and feedback resolve per presented frame in [`crate::frame_pacing`].
 //!
 //! The structure mirrors anvil's `AnvilState`/`Backend` split (a state struct generic over a
-//! backend trait, with backend specifics isolated in `winit.rs`/`udev.rs`) so anvil-derived code
+//! backend trait, with backend specifics isolated in `winit.rs`/`udev/mod.rs`) so anvil-derived code
 //! ports cleanly as the compositor grows.
 
 mod backend;
@@ -212,7 +212,7 @@ pub struct CrucibleState<B: Backend + 'static> {
     /// Set while an IPC focus request (`focus-pid`, `focus-live`) applies its layout: the
     /// switch-induced hover is absorbed (recorded without a refocus) so it cannot steal focus from
     /// the requested target ([`Self::with_hover_absorbed`]).
-    pub hover_absorb: bool,
+    pub(crate) hover_absorb: bool,
     /// Workspace persistence, IPC and picker state; see [`crate::persist`].
     pub persist: crate::persist::PersistState,
     /// Workspace header strip toggle and consumed-button record.
@@ -267,26 +267,36 @@ pub struct DndIcon {
     pub offset: Point<i32, Logical>,
 }
 
+/// Binds a fresh Wayland listening socket (`wayland-N` under `XDG_RUNTIME_DIR`). Called by both
+/// entry points before any backend initialises, so a failure is a clean startup error.
+///
+/// # Errors
+/// The socket cannot be created (no or unwritable `XDG_RUNTIME_DIR`, no free `wayland-N`).
+pub fn bind_wayland_socket()
+-> Result<ListeningSocketSource, smithay::reexports::wayland_server::BindError> {
+    ListeningSocketSource::new_auto()
+}
+
 impl<B: Backend + 'static> CrucibleState<B> {
     /// Builds the compositor state on top of an existing [`Display`] and calloop [`LoopHandle`].
     ///
-    /// Creates the Wayland socket (when `listen_on_socket` is set), registers the display as a
+    /// Registers the already-bound Wayland `socket` (see [`bind_wayland_socket`]; `None` for no
+    /// listening socket), registers the display as a
     /// calloop source, initializes every Wayland global, and creates the seat with keyboard +
     /// pointer capabilities. Input-event routing into the seat lives in [`crate::input`].
     pub fn init(
         display: Display<CrucibleState<B>>,
         handle: LoopHandle<'static, CrucibleState<B>>,
         backend_data: B,
-        listen_on_socket: bool,
+        socket: Option<ListeningSocketSource>,
         keyboard_config: &crucible_config::KeyboardConfig,
         greeter: bool,
     ) -> CrucibleState<B> {
         let dh = display.handle();
         let clock = Clock::new();
 
-        // Create and register the Wayland listening socket so clients can connect.
-        let socket_name = if listen_on_socket {
-            let source = ListeningSocketSource::new_auto().unwrap();
+        // Register the Wayland listening socket so clients can connect.
+        let socket_name = if let Some(source) = socket {
             let socket_name = source.socket_name().to_string_lossy().into_owned();
             handle
                 .insert_source(source, |client_stream, _, data| {

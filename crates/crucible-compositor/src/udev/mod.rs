@@ -411,8 +411,8 @@ impl Backend for UdevData {
 /// libinput source, adds every present GPU (primary first), starts XWayland, then runs the calloop
 /// event loop until [`CrucibleState::running`] is cleared. Rendering is driven per-output on VBlank;
 /// see [`CrucibleState::frame_finish`] / [`CrucibleState::render_surface`].
-pub fn run_udev() {
-    run_udev_mode(None);
+pub fn run_udev() -> i32 {
+    run_udev_mode(None)
 }
 
 /// [`run_udev`], optionally in greeter mode (`crucible greeter`); returns the process exit status
@@ -430,6 +430,15 @@ pub fn run_udev_mode(greeter: Option<crate::greeter::GreeterSetup>) -> i32 {
         }
     };
     let display = Display::new().unwrap();
+    // Bind the Wayland socket before any backend initialises: a failure exits cleanly, with no
+    // window opened and no session taken.
+    let socket = match crate::state::bind_wayland_socket() {
+        Ok(socket) => socket,
+        Err(err) => {
+            error!("cannot create the Wayland socket: {err}");
+            return 1;
+        }
+    };
     let mut display_handle = display.handle();
 
     // Initialize the libseat session (grants DRM + input access without root).
@@ -489,7 +498,7 @@ pub fn run_udev_mode(greeter: Option<crate::greeter::GreeterSetup>) -> i32 {
         display,
         event_loop.handle(),
         data,
-        true,
+        Some(socket),
         &startup_config.keyboard,
         greeter_mode,
     );

@@ -271,7 +271,7 @@ mod tests {
         assert_eq!(s, Stat { ppid: 7, tpgid: 99 });
         let s = parse_stat("42 (we ird) x) S 7 42 42 34816 -1 0").unwrap();
         assert_eq!(s, Stat { ppid: 7, tpgid: -1 });
-        // A comm holding `) ` (identity.rs's former `parse_stat_ppid` case).
+        // A comm that itself holds `) ` (the field split must use the last `)`).
         assert_eq!(
             parse_stat("42 (a) b) S 7 42 42 0 5").map(|s| s.ppid),
             Some(7)

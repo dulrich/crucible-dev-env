@@ -117,8 +117,9 @@ impl<B: Backend + 'static> CrucibleState<B> {
                 use smithay::backend::input::Device;
                 self.key_remap.remove_source(&device.id());
             }
-            // Touch/gesture/device events are not handled yet; the udev source inspects
-            // DeviceAdded/DeviceRemoved itself for keyboard-LED bookkeeping before calling us.
+            // Every other event (touch, gesture, tablet, switch, `DeviceAdded`) falls through
+            // unhandled; the udev source inspects `DeviceAdded`/`DeviceRemoved` itself for
+            // keyboard-LED bookkeeping before calling us.
             _ => {}
         }
     }

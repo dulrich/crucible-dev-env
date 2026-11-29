@@ -130,6 +130,20 @@ pub struct Peer {
     pub uid: u32,
 }
 
+/// The credentials (`SO_PEERCRED` at connect time) of `client`, or `None` when the connection
+/// cannot report them or the pid does not fit `u32`.
+#[must_use]
+pub fn peer_credentials(
+    dh: &smithay::reexports::wayland_server::DisplayHandle,
+    client: &smithay::reexports::wayland_server::Client,
+) -> Option<Peer> {
+    let c = client.get_credentials(dh).ok()?;
+    Some(Peer {
+        pid: u32::try_from(c.pid).ok()?,
+        uid: c.uid,
+    })
+}
+
 /// Runs the five pinned checks for a `bind_surface(grant, root_pid)` from `peer` on a surface
 /// that `has_role` or not; on success consumes the grant and returns its spawn pid.
 ///
