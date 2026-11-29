@@ -45,6 +45,10 @@ See [`config.md`](config.md#autostart) for the `autostart` semantics.
 
 `cde.sh` sets the first wallpaper at startup. To rotate it under CDE, run `~/.local/bin/cde-wallpaper-rotate` (the installed `scripts/wallpaper-rotate.sh`) from cron (`cde-wallpaper-rotate --help` shows the options and an example line). Set `WALLPAPER_DIR` to the directory of images to rotate through. If you also have an X session that rotates wallpapers with `feh`, give the two cron jobs separate names or state files so they do not overwrite each other.
 
+## Runtime self-check
+
+`crucible check-runtime` proves the runtime-loaded EGL/GBM path works on the host without starting a compositor, one verdict line per tier on stdout (`ok `, `FAIL ` or `skip `; libEGL warnings go to stderr), exit 1 on any FAIL. Tier 1 `dlopen`s `libEGL.so.1`; tier 2 requires a GBM platform in the EGL client extensions; tier 3 opens a render node (`--device <path>`, else `CDE_DRM_DEVICE`, else the first readable `renderD*`), builds a GBM device, an EGL display and a context. An explicitly named device that cannot be opened is a FAIL. When no render node is readable (as over ssh on host-b, where the ssh user is outside the `render` group) the hardware device is skipped and a software EGL device is checked instead. `scripts/deploy.sh` runs it from the staging directory on every target before anything is written to the install dir. The measured behaviour is in [`spikes/egl-probe/`](spikes/egl-probe/).
+
 ## Reverting and falling back to i3
 
 1. **If CDE crashes or quits,** the `exec` means you land back at the tty1 login prompt. There is no autologin, so it cannot loop.

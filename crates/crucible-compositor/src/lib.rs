@@ -123,3 +123,6 @@ pub mod lock_config;
 
 /// `crucible greeter`: kiosk-mode login panel driving greetd (plan 42).
 pub mod greeter;
+
+/// `crucible check-runtime`: the EGL/GBM runtime self-check the deploy runs on every target.
+pub mod selfcheck;

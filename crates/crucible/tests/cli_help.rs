@@ -38,7 +38,7 @@ fn subcommand_help_prints_usage_with_no_side_effects() {
     let dir = std::env::temp_dir().join(format!("cde-cli-sub-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    for sub in ["pick", "resume", "msg"] {
+    for sub in ["pick", "resume", "msg", "check-runtime"] {
         for flag in ["--help", "-h"] {
             let out = Command::new(env!("CARGO_BIN_EXE_crucible"))
                 .args([sub, flag])
@@ -344,5 +344,34 @@ fn winit_exits_1_with_a_diagnostic_when_the_wayland_socket_cannot_be_bound() {
     assert!(
         output.contains("cannot create the Wayland socket"),
         "missing the socket diagnostic: {output}"
+    );
+}
+
+#[test]
+fn check_runtime_device_without_value_is_a_usage_error() {
+    let out = Command::new(env!("CARGO_BIN_EXE_crucible"))
+        .args(["check-runtime", "--device"])
+        .output()
+        .expect("spawn crucible");
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("usage: crucible check-runtime"),
+        "{out:?}"
+    );
+}
+
+/// An explicitly named device that cannot be opened is a FAIL naming the path, never a fallback.
+#[test]
+fn check_runtime_explicit_missing_device_fails_naming_the_path() {
+    let out = Command::new(env!("CARGO_BIN_EXE_crucible"))
+        .args(["check-runtime", "--device", "/nonexistent/renderD999"])
+        .output()
+        .expect("spawn crucible");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.lines()
+            .any(|l| l.starts_with("FAIL ") && l.contains("/nonexistent/renderD999")),
+        "{text}"
     );
 }
