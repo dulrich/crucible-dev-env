@@ -4,6 +4,21 @@ All notable changes to Crucible Dev Env are recorded here, in the [Keep a Change
 
 CDE uses pre-1.0 semantic versioning: a breaking change to the config, `session.kdl` or the IPC protocol bumps the minor version; anything else bumps the patch.
 
+## 0.9.2 — 2026-11-30
+
+### Fixed
+
+- `wlr-randr` and other output-management clients are now checked against the same placement rules the compositor uses for hotplug and reload. A configuration that would overlap outputs, drop an output to a fallback position, ignore a requested position, or put an origin outside ±65536 fails, and nothing changes. A scale-only change that re-strips the outputs is now accepted.
+- When two outputs share a connector name, only the one created first takes a configured position or a live override. If it disconnects, the other one takes over its position and override. While the duplicate name exists, any move fails.
+- Output-management clients get one update per event-loop iteration with a new serial, so a client's configuration is no longer cancelled against a stale serial after a hotplug. An active snip ends before any output geometry change.
+- Reloading the config with changed `output` blocks clears live `wlr-randr` overrides and applies the configured scale and position.
+- A head a client released is never announced to it again. When that output later goes away, its mode objects are still finished.
+- When a connector fails to start after it was mapped, its output-management head is withdrawn and the remaining outputs close the gap. Previously the head stayed advertised and the gap stayed open.
+
+### Changed
+
+- A live move through output management places outputs that have no configured position to the right of the positioned outputs, then keeps them there.
+
 ## 0.9.1 — 2026-11-30
 
 ### Fixed
