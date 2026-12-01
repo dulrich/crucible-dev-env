@@ -464,7 +464,7 @@ impl CrucibleState<UdevData> {
                 crtc,
             })
             .collect();
-        let desired = output::desired_output_positions(self);
+        let desired = self.desired_output_positions();
         let plan = plan::plan_disconnect(&output::output_strip(&self.space), &departing, &desired);
         if !plan.remove.is_empty() {
             self.begin_geometry_change();

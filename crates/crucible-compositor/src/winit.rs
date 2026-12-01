@@ -196,6 +196,8 @@ pub fn run_winit_mode(greeter: Option<crate::greeter::GreeterSetup>) -> i32 {
             serial_number: "Unknown".into(),
         },
     );
+    // The one head-id writer, right after creation.
+    crate::output_management::assign_head_id(&output);
     let _global = output.create_global::<CrucibleState<WinitData>>(&display_handle);
     output.change_current_state(
         Some(mode),

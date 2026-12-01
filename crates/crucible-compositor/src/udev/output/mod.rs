@@ -45,7 +45,7 @@ use crate::{
 };
 
 use super::{OutputElements, UdevData};
-use crate::output_layout::{self as plan, DesiredPositions, MappedOutput, OutputPlan};
+use crate::output_layout::{self as plan, MappedOutput, OutputPlan};
 mod adopt;
 mod records;
 
@@ -74,13 +74,6 @@ pub(super) fn output_strip(space: &Space<WindowElement>) -> Vec<MappedOutput<Ude
             })
         })
         .collect()
-}
-
-/// The desired origin of each output by connector name: the **only** source the planner is fed
-/// from (live overrides over config positions; see
-/// [`CrucibleState::desired_output_positions`]).
-pub(super) fn desired_output_positions(state: &CrucibleState<UdevData>) -> DesiredPositions {
-    state.desired_output_positions()
 }
 
 /// The logical size Smithay's `Space` will report for `output` once mapped (transformed mode
@@ -142,7 +135,7 @@ pub(super) fn apply_plan(state: &mut CrucibleState<UdevData>, plan: &OutputPlan<
 /// moves everything to its right. The placement rule itself lives in [`plan::plan_reflow`]; it
 /// also re-places outputs whose desired position changed.
 pub(super) fn reflow_outputs(state: &mut CrucibleState<UdevData>) {
-    let desired = desired_output_positions(state);
+    let desired = state.desired_output_positions();
     let plan = plan::plan_reflow(&output_strip(&state.space), &desired);
     warn_plan(&plan);
     apply_positions(state, &plan);
@@ -216,13 +209,80 @@ fn drop_mapped_output(state: &mut CrucibleState<UdevData>, key: UdevOutputId) {
             pending.output.clone()
         }
     };
-    state.night_light.cache.remove(&(key.device_id, key.crtc));
-    // Migrate this output's model workspaces (and their windows) onto a survivor before
-    // unmapping the Smithay output, so no window is destroyed on disconnect.
-    state.unregister_output(&output);
-    state.space.unmap_output(&output);
-    state.space.refresh();
+    teardown_output(state, &output);
+    // The record owns the output's `wl_output` global (plan 44 invariant 6): it is removed here,
+    // exactly once, never by the teardown.
     drop(record);
-    // A removed output leaves the presentation gate (a pending lock waiting on it re-evaluates).
-    state.present_gate_prune();
+}
+
+/// One step of an output's teardown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TeardownStep {
+    /// End an active snip: a teardown is a geometry change, so nothing is mutated before it.
+    EndSnip,
+    /// Forget the night-light record of the output's `(device, crtc)`.
+    ForgetNightLight,
+    /// Migrate the model workspaces (and their windows) onto a survivor, so no window is
+    /// destroyed on disconnect.
+    Unregister,
+    /// Unmap the Smithay output.
+    Unmap,
+    /// Refresh the Space.
+    Refresh,
+    /// A removed output leaves the presentation gate (a pending lock waiting on it re-evaluates).
+    PruneGate,
+}
+
+/// The teardown, in order: the snip ends before any mutation.
+const TEARDOWN: [TeardownStep; 6] = [
+    TeardownStep::EndSnip,
+    TeardownStep::ForgetNightLight,
+    TeardownStep::Unregister,
+    TeardownStep::Unmap,
+    TeardownStep::Refresh,
+    TeardownStep::PruneGate,
+];
+
+/// The one teardown of a mapped output, shared by a disconnect ([`drop_mapped_output`]) and an
+/// adoption failure. It never touches the output's `wl_output` global (its record owns that) and
+/// does not reflow: the caller does where nothing reflows later. Unregistering an output the model
+/// never bound is a no-op, so the exit before registration uses it too. The head retracts through
+/// the per-iteration publication.
+pub(super) fn teardown_output(state: &mut CrucibleState<UdevData>, output: &Output) {
+    for step in TEARDOWN {
+        match step {
+            TeardownStep::EndSnip => state.begin_geometry_change(),
+            TeardownStep::ForgetNightLight => {
+                if let Some(id) = output.user_data().get::<UdevOutputId>() {
+                    state.night_light.cache.remove(&(id.device_id, id.crtc));
+                }
+            }
+            TeardownStep::Unregister => state.unregister_output(output),
+            TeardownStep::Unmap => state.space.unmap_output(output),
+            TeardownStep::Refresh => state.space.refresh(),
+            TeardownStep::PruneGate => state.present_gate_prune(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_teardown_ends_the_snip_before_any_mutation() {
+        // An adoption failure after a snip began between the initial mapping and the deferred
+        // adoption: the geometry change cancels it first, and every mutation follows.
+        assert_eq!(TEARDOWN[0], TeardownStep::EndSnip);
+        assert_eq!(
+            TEARDOWN[1..],
+            [
+                TeardownStep::ForgetNightLight,
+                TeardownStep::Unregister,
+                TeardownStep::Unmap,
+                TeardownStep::Refresh,
+                TeardownStep::PruneGate,
+            ]
+        );
+    }
 }

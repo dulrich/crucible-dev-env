@@ -65,6 +65,9 @@ impl CrucibleState<UdevData> {
                 serial_number,
             },
         );
+        // The one head-id writer, before any rank read (the effective scale and the connect planner
+        // rank by it before the output is mapped).
+        crate::output_management::assign_head_id(&output);
         let global = output.create_global::<CrucibleState<UdevData>>(&self.display_handle);
 
         // Place this output by the placement rule (its configured position, else the strip). The
@@ -94,7 +97,7 @@ impl CrucibleState<UdevData> {
         output.set_preferred(wl_mode);
         output.change_current_state(Some(wl_mode), None, Some(scale), None);
         let (width, height) = super::logical_size(&output);
-        let desired = super::desired_output_positions(self);
+        let desired = self.desired_output_positions();
         let connect = plan::plan_connect(
             &output_strip(&self.space),
             plan::MappedOutput {
@@ -127,7 +130,9 @@ impl CrucibleState<UdevData> {
             Ok(planes) => planes,
             Err(err) => {
                 warn!("Failed to query crtc planes: {}", err);
-                self.space.unmap_output(&output);
+                // Not yet registered with the model: `unregister_output` is then a no-op, the rest
+                // is the same teardown.
+                super::teardown_output(self, &output);
                 return;
             }
         };
@@ -284,10 +289,10 @@ impl CrucibleState<UdevData> {
             Ok(drm_output) => drm_output,
             Err(err) => {
                 warn!("Failed to initialize drm output: {}", err);
-                self.unregister_output(&output);
-                self.space.unmap_output(&output);
-                self.space.refresh();
-                self.present_gate_prune();
+                // One teardown (the dropped record then removes the global), then close the gap the
+                // removed output left.
+                super::teardown_output(self, &output);
+                super::reflow_outputs(self);
                 return;
             }
         };
@@ -362,17 +367,10 @@ impl CrucibleState<UdevData> {
             device_id: node,
             crtc,
         };
-        let plan = plan::plan_disconnect(
-            &output_strip(&self.space),
-            &[id],
-            &plan::DesiredPositions::new(),
-        );
-        if !plan.remove.is_empty() {
+        if output_for(&self.space, id).is_some() {
             self.begin_geometry_change();
-        }
-        // Only the removal is applied here; the rescan that reports it reflows once afterwards.
-        for key in &plan.remove {
-            drop_mapped_output(self, *key);
+            // Only the removal is applied here; the rescan that reports it reflows once afterwards.
+            drop_mapped_output(self, id);
         }
     }
 }
