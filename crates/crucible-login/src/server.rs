@@ -95,7 +95,8 @@ struct Client {
 /// returns.
 ///
 /// Each iteration polls the signal pipe, the listener, the session channel, the logout
-/// greeter's ready pipe, the worker sockets the daemon waits on and the clients; it only reads
+/// greeter's ready pipe, the worker sockets the daemon waits on, an adopted worker's pidfd
+/// and the clients; child exits are handled right after the session channel is read; it only reads
 /// bytes and hands them to the daemon. A client request is tagged with its client id; its reply
 /// (immediate or after a worker reply, a ready wait or a queued start) comes out of the
 /// daemon's reply slot and is written to that client.
@@ -113,6 +114,7 @@ pub fn serve<B: Backend, V: Vt>(
         let ready_fd = daemon.ready_fd();
         let greeter_fd = daemon.greeter_ready_fd();
         let worker_fds = daemon.worker_fds();
+        let child_fds = daemon.child_fds();
         let mut fds: Vec<libc::pollfd> = vec![
             pfd(sig.as_raw_fd()),
             pfd(listener.as_raw_fd()),
@@ -120,6 +122,8 @@ pub fn serve<B: Backend, V: Vt>(
             pfd(greeter_fd.unwrap_or(-1)),
         ];
         fds.extend(worker_fds.iter().map(|&fd| pfd(fd)));
+        let first_child = fds.len();
+        fds.extend(child_fds.iter().map(|&fd| pfd(fd)));
         let first_client = fds.len();
         fds.extend(clients.iter().map(|c| pfd(c.stream.as_raw_fd())));
         let timeout = daemon.next_deadline().map_or(-1, |d| {
@@ -136,6 +140,11 @@ pub fn serve<B: Backend, V: Vt>(
             }
         }
         let now = Instant::now();
+        // Child exits (SIGCHLD, or an adopted worker's pidfd) are handled after the session
+        // channel is read, so a `quit` that arrived with the exit takes the hand-off path.
+        let mut reap = fds[first_child..first_client]
+            .iter()
+            .any(|pf| pf.revents != 0);
 
         if fds[0].revents != 0 {
             let mut buf = [0u8; 64];
@@ -147,7 +156,7 @@ pub fn serve<B: Backend, V: Vt>(
                 tracing::info!("stopping");
                 break 'main;
             }
-            daemon.poll_children(now);
+            reap = true;
         }
         if fds[1].revents != 0 {
             match listener.accept() {
@@ -173,13 +182,19 @@ pub fn serve<B: Backend, V: Vt>(
             let (got, eof) = read_pipe(rfd);
             daemon.on_session_input(&got, eof, now);
         }
+        if reap {
+            daemon.poll_children(now);
+            if daemon.fatal().is_some() {
+                break 'main;
+            }
+        }
         if let Some(gfd) = greeter_fd
             && fds[3].revents != 0
         {
             let (got, eof) = read_pipe(gfd);
             daemon.on_greeter_input(&got, eof);
         }
-        if fds[4..first_client].iter().any(|pf| pf.revents != 0) {
+        if fds[4..first_child].iter().any(|pf| pf.revents != 0) {
             daemon.on_worker_input(now);
         }
         let mut gone = Vec::new();
@@ -209,9 +224,13 @@ pub fn serve<B: Backend, V: Vt>(
         take_and_send(&mut daemon, &mut clients, &mut gone);
         clients.retain(|c| !gone.contains(&c.id));
     }
+    let fatal = daemon.fatal().map(str::to_owned);
     daemon.shutdown(STOP_GRACE);
     let _ = fs::remove_file(sock_path);
-    Ok(())
+    match fatal {
+        Some(e) => Err(io::Error::other(e)),
+        None => Ok(()),
+    }
 }
 
 /// Writes the daemon's pending reply (if any) to the client that asked.

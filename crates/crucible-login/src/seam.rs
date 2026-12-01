@@ -15,7 +15,7 @@
 //! one request is outstanding per handle. The daemon polls the fds of the handles it is waiting
 //! on (request → worker fd readable → reply → the daemon's reply slot → the client).
 
-use std::os::fd::{OwnedFd, RawFd};
+use std::os::fd::{BorrowedFd, OwnedFd, RawFd};
 
 use crucible_greetd::{AuthMessageType, Secret};
 
@@ -103,6 +103,9 @@ pub enum ExitStatus {
     Code(i32),
     /// Killed by this signal.
     Signal(i32),
+    /// Exited, status unknown: an adopted worker (a restarted daemon's, not its child) is
+    /// watched through its pidfd, which reports the exit but not the status.
+    Unknown,
 }
 
 /// Where [`Child::signal`] aims a signal.
@@ -131,6 +134,11 @@ pub trait Child {
     fn try_wait(&mut self) -> Result<Option<ExitStatus>, SeamError>;
     /// Sends a signal (`libc::SIGTERM`, `libc::SIGKILL`); a no-op once it has exited.
     fn signal(&mut self, sig: i32) -> Result<(), SeamError>;
+    /// An fd that becomes readable when the process exits, for a process that is not this
+    /// daemon's child (an adopted worker: no `SIGCHLD`). `None` for a child (the default).
+    fn exit_fd(&self) -> Option<RawFd> {
+        None
+    }
 }
 
 /// A reply collected by [`SessionHandle::take_reply`]; which one depends on the request sent.
@@ -179,4 +187,21 @@ pub trait Backend {
     type Handle: SessionHandle;
     /// Starts a conversation for `user` with the service of `class`.
     fn begin(&mut self, class: Class, user: &str) -> Result<Self::Handle, SeamError>;
+
+    /// Hands the spawned user session (`child`, its session channel `chan`, on `vt`) to the
+    /// service manager's fd store so a restarted daemon can adopt it. Best effort: an error is
+    /// logged and the session runs unadopted. The default stores nothing.
+    fn store_session(
+        &mut self,
+        child: &<Self::Handle as SessionHandle>::Child,
+        chan: BorrowedFd<'_>,
+        vt: u32,
+    ) -> Result<(), SeamError> {
+        let _ = (child, chan, vt);
+        Ok(())
+    }
+    /// The stored (or adopted) user session reported ready: its record moves to `Running`.
+    fn session_running(&mut self) {}
+    /// The user session ended: everything stored for it is removed from the fd store.
+    fn unstore_session(&mut self) {}
 }

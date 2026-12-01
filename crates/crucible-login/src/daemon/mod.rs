@@ -11,7 +11,7 @@
 //! a time; SIGCHLD, the session and greeter pipes and the timers are served meanwhile.
 
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
 use crucible_greetd::{ErrorType, Request, Response, Secret};
@@ -24,6 +24,7 @@ use crate::vt::Vt;
 
 mod greeter;
 mod lifecycle;
+pub mod recover;
 mod requests;
 mod session;
 
@@ -151,6 +152,11 @@ pub struct Daemon<B: Backend, V: Vt> {
     asker: Option<Asker>,
     /// The reply waiting for the server.
     reply: Option<(ClientId, Response)>,
+    /// Why the daemon must exit 1 (set by an adopted session's crash with a surviving VT
+    /// holder); the server stops on it.
+    fatal: Option<String>,
+    /// The user session was adopted from a previous daemon run (through the fd store).
+    adopted: bool,
 }
 
 fn error(description: impl Into<String>) -> Response {
@@ -188,11 +194,17 @@ impl<B: Backend, V: Vt> Daemon<B, V> {
             closing: Vec::new(),
             asker: None,
             reply: None,
+            fatal: None,
+            adopted: false,
         }
     }
 
-    /// Starts the greeter on its VT and switches to it (once its start sequence completes).
+    /// Starts the greeter on its VT and switches to it (once its start sequence completes); not
+    /// while an adopted session runs.
     pub fn start(&mut self, now: Instant) {
+        if self.session_active() {
+            return;
+        }
         self.start_greeter(now, None);
         self.drive(now);
     }
@@ -325,6 +337,24 @@ impl<B: Backend, V: Vt> Daemon<B, V> {
             _ => None,
         };
         [auth, greeter, session].into_iter().flatten().collect()
+    }
+
+    /// Exit fds of children that are not this daemon's (an adopted worker's pidfd): no `SIGCHLD`
+    /// comes for them, so the server polls these and calls [`Daemon::poll_children`] when one is
+    /// readable, after it has read the session channel (a `quit` that came with the exit takes
+    /// the hand-off path).
+    pub fn child_fds(&self) -> Vec<RawFd> {
+        match &self.session {
+            UserSession::Starting { run, .. }
+            | UserSession::Running { run, .. }
+            | UserSession::Closing { run, .. } => run.child.exit_fd().into_iter().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Why the daemon must stop and exit 1, if it must.
+    pub fn fatal(&self) -> Option<&str> {
+        self.fatal.as_deref()
     }
 
     /// The earliest timer the poll loop must wake for.

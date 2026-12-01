@@ -59,6 +59,8 @@ impl<B: Backend, V: Vt> Daemon<B, V> {
             _ => None,
         };
         if session_exit.is_some() {
+            self.backend.unstore_session();
+            let adopted = std::mem::take(&mut self.adopted);
             match std::mem::replace(&mut self.session, UserSession::None) {
                 UserSession::Starting { .. } => {
                     self.answer(error("the session exited before it was ready"));
@@ -72,6 +74,9 @@ impl<B: Backend, V: Vt> Daemon<B, V> {
                     }
                 }
                 UserSession::Running { .. } => {
+                    if adopted && !self.adopted_vt_clear() {
+                        return;
+                    }
                     tracing::info!("session ended; restarting the greeter");
                     self.backoff.reset();
                     match self.greeter {
@@ -167,6 +172,8 @@ impl<B: Backend, V: Vt> Daemon<B, V> {
             &mut closing,
             Instant::now() + Duration::from_secs(1),
         );
+        // The user session (if any) has ended or been given up on: nothing stays stored.
+        self.backend.unstore_session();
     }
 }
 

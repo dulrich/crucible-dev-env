@@ -8,6 +8,8 @@ StartLimitIntervalSec=30
 
 [Service]
 Type=idle
+NotifyAccess=main
+FileDescriptorStoreMax=8
 ExecStart=/opt/cde/bin/cde-login
 IgnoreSIGPIPE=no
 SendSIGHUP=yes

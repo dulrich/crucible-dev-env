@@ -68,6 +68,14 @@ pub enum Rep {
     Error(String),
     /// The request succeeded.
     Ok,
+    /// A user worker's session is open: its logind session id and the uid it runs as (what a
+    /// restarted daemon needs to adopt the session).
+    Opened {
+        /// `XDG_SESSION_ID`.
+        session: String,
+        /// The account's uid.
+        uid: u32,
+    },
     /// The user process was started.
     Spawned(i32),
 }
@@ -279,6 +287,10 @@ mod tests {
             Rep::AuthError("Authentication failure".into()),
             Rep::Error("x".into()),
             Rep::Ok,
+            Rep::Opened {
+                session: "c2".into(),
+                uid: 1000,
+            },
             Rep::Spawned(4242),
         ] {
             assert_eq!(Rep::decode(&r.encode()).unwrap(), r);
@@ -296,6 +308,7 @@ mod tests {
             br#"{"Open":{"vt":8,"env":[],"extra":1}}"#,
             br#"{"Open":{"vt":8,"class":"User","env":[]}}"#,
             br#"{"Open":{"env":[]}}"#,
+            br#"{"Opened":{"session":"3"}}"#,
         ] {
             assert!(Req::decode(b).is_err(), "{b:?}");
             assert!(Rep::decode(b).is_err(), "{b:?}");

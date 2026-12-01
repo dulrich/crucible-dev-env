@@ -141,7 +141,7 @@ fn serve(sock: RawFd, pam: &mut Pam, class: Class, account: &str, phase: &mut Ph
                 if matches!(phase, Phase::Opened { .. }) {
                     reply(sock, &Rep::Error("session already open".into()));
                 } else {
-                    serve_open(sock, pam, class, vt, &env, phase);
+                    serve_open(sock, pam, class, account, vt, &env, phase);
                 }
             }
             Req::Spawn {
@@ -182,6 +182,7 @@ fn serve_open(
     sock: RawFd,
     pam: &mut Pam,
     class: Class,
+    account: &str,
     vt: u32,
     env: &[String],
     phase: &mut Phase,
@@ -200,8 +201,10 @@ fn serve_open(
     match r {
         // `phase` stays `Opened`: the daemon answers the error with `Close`, and the teardown
         // then closes the PAM session and deletes the credentials.
-        Ok(()) => match require_session_id(&pam.envlist(), vt) {
-            Ok(()) => reply(sock, &Rep::Ok),
+        Ok(()) => match require_session_id(&pam.envlist(), vt)
+            .and_then(|id| open_reply(class, account, id))
+        {
+            Ok(r) => reply(sock, &r),
             Err(m) => {
                 tracing::error!("{m}");
                 reply(sock, &Rep::Error(m))
@@ -223,10 +226,24 @@ fn logind_session_id(env: &[String]) -> Option<&str> {
 
 /// An opened session must be registered with logind: both PAM services reach `pam_systemd`, so
 /// a healthy open always carries the id, and without one the session cannot run.
-fn require_session_id(env: &[String], vt: u32) -> Result<(), String> {
+fn require_session_id(env: &[String], vt: u32) -> Result<String, String> {
     logind_session_id(env)
-        .map(|_| ())
+        .map(str::to_owned)
         .ok_or_else(|| format!("logind registered no session on tty{vt}"))
+}
+
+/// The open reply: a user worker reports its session id and uid (the daemon stores them for a
+/// restarted daemon's adoption); a greeter worker a bare `Ok`.
+fn open_reply(class: Class, account: &str, session: String) -> Result<Rep, String> {
+    match class {
+        Class::Greeter => Ok(Rep::Ok),
+        Class::User => crate::sys::lookup_account(account)
+            .map(|a| Rep::Opened {
+                session,
+                uid: a.uid,
+            })
+            .map_err(|e| format!("account {account:?}: {e}")),
+    }
 }
 
 /// What the user process is: the account from authentication, the class from the fork, the VT
@@ -349,6 +366,8 @@ fn wait_user(pid: i32) -> i32 {
     match decode_status(st) {
         ExitStatus::Code(c) => c,
         ExitStatus::Signal(s) => 128 + s,
+        // Never decoded from a wait status.
+        ExitStatus::Unknown => 1,
     }
 }
 
@@ -368,7 +387,10 @@ mod tests {
         assert_eq!(logind_session_id(&env(&["XDG_SESSION_ID="])), None);
         assert_eq!(logind_session_id(&env(&["XDG_SESSION_ID_X=1"])), None);
         assert_eq!(logind_session_id(&env(&["X_XDG_SESSION_ID=1"])), None);
-        assert_eq!(require_session_id(&env(&["XDG_SESSION_ID=c2"]), 8), Ok(()));
+        assert_eq!(
+            require_session_id(&env(&["XDG_SESSION_ID=c2"]), 8),
+            Ok("c2".into())
+        );
         assert_eq!(
             require_session_id(&env(&["XDG_SESSION_ID_X=1"]), 8),
             Err("logind registered no session on tty8".into())

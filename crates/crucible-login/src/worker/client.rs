@@ -2,20 +2,31 @@
 #![allow(unsafe_code)]
 
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 
 use crucible_greetd::{Secret, wipe};
 
 use super::process::worker_main;
 use super::proto::{Rep, Req, recv_flags, send};
+use crate::fdstore::{Phase, Record, SessionFds, Store};
 use crate::seam::{
     AuthStep, Backend, Child, Class, ExitStatus, OpenSpec, Reply, SeamError, SessionHandle,
     SignalTarget, SpawnSpec, signal_target,
 };
 
-/// The production backend.
+/// The production backend. With a [`Store`], a spawned user session is handed to the systemd fd
+/// store (`crate::fdstore`).
 #[derive(Debug, Default)]
-pub struct PamBackend;
+pub struct PamBackend {
+    store: Option<Store>,
+}
+
+impl PamBackend {
+    /// A backend storing user sessions in `store` (when there is a notify socket).
+    pub fn new(store: Option<Store>) -> Self {
+        Self { store }
+    }
+}
 
 /// The daemon's end of one worker.
 #[derive(Debug)]
@@ -26,6 +37,8 @@ pub struct PamHandle {
     sent: Option<Sent>,
     /// The user pid and pidfd from the `Spawned` reply, for [`SessionHandle::into_child`].
     spawned: Option<(i32, Option<OwnedFd>)>,
+    /// The logind session id and uid from a user worker's `Opened` reply.
+    session: Option<(String, u32)>,
 }
 
 /// Which request a reply answers.
@@ -49,6 +62,11 @@ pub struct WorkerChild {
     /// The user process's pidfd from the `Spawned` reply; `None` if the worker sent none.
     user_pidfd: Option<OwnedFd>,
     status: Option<ExitStatus>,
+    /// The logind session id and uid (a user session).
+    session: Option<(String, u32)>,
+    /// The worker's pidfd when it is adopted (not our child): `try_wait` polls it, never
+    /// `waitpid`, and signals go through it.
+    adopted: Option<OwnedFd>,
 }
 
 fn other(e: impl std::fmt::Display) -> SeamError {
@@ -95,7 +113,113 @@ impl Backend for PamBackend {
             pid,
             sent: None,
             spawned: None,
+            session: None,
         })
+    }
+
+    fn store_session(
+        &mut self,
+        child: &WorkerChild,
+        chan: BorrowedFd<'_>,
+        vt: u32,
+    ) -> Result<(), SeamError> {
+        let Some(store) = &mut self.store else {
+            return Ok(());
+        };
+        let (Some(sock), Some(user), Some((session, uid))) =
+            (&child._sock, &child.user_pidfd, &child.session)
+        else {
+            return Err(other(
+                "the session lacks a socket, user pidfd or session id",
+            ));
+        };
+        // Our own unreaped child: its pid cannot have been reused.
+        let worker = pidfd_open(child.worker).map_err(other)?;
+        let rec = Record {
+            session: session.clone(),
+            uid: *uid,
+            vt,
+            phase: Phase::Starting,
+        };
+        let fds = SessionFds {
+            sock: sock.as_fd(),
+            ready: chan,
+            worker: worker.as_fd(),
+            child: user.as_fd(),
+        };
+        store.store(&fds, rec).map_err(other)?;
+        tracing::info!("fd store: session {session} stored");
+        Ok(())
+    }
+
+    fn session_running(&mut self) {
+        if let Some(store) = &mut self.store
+            && let Err(e) = store.running()
+        {
+            tracing::warn!("fd store: rewriting the session record: {e}");
+        }
+    }
+
+    fn unstore_session(&mut self) {
+        if let Some(store) = &mut self.store
+            && store.holds()
+        {
+            store.remove_all();
+            tracing::info!("fd store: session removed");
+        }
+    }
+}
+
+/// `pidfd_open(pid, 0)`.
+fn pidfd_open(pid: i32) -> io::Result<OwnedFd> {
+    // SAFETY: pidfd_open(2) only creates an fd.
+    let r = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0u32) };
+    if r < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a fresh fd we own.
+    Ok(unsafe { OwnedFd::from_raw_fd(r as RawFd) })
+}
+
+/// `pidfd_send_signal(fd, sig, NULL, 0)`.
+fn pidfd_signal(fd: BorrowedFd<'_>, sig: i32) -> i64 {
+    // SAFETY: pidfd_send_signal(2) with a NULL siginfo.
+    unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            fd.as_raw_fd(),
+            sig,
+            std::ptr::null::<libc::siginfo_t>(),
+            0u32,
+        )
+    }
+}
+
+/// The pid behind a pidfd (`Pid:` in its fdinfo), for logs; 0 if unknown.
+fn pidfd_pid(fd: BorrowedFd<'_>) -> i32 {
+    std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("Pid:"))
+                .and_then(|p| p.trim().parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+impl WorkerChild {
+    /// A worker a previous daemon run stored (it is not this daemon's child): its socket, its
+    /// pidfd and the user process's pidfd, from the fd store.
+    pub fn adopted(sock: OwnedFd, worker: OwnedFd, user_pidfd: OwnedFd) -> Self {
+        Self {
+            _sock: Some(sock),
+            worker: pidfd_pid(worker.as_fd()),
+            user: pidfd_pid(user_pidfd.as_fd()),
+            user_pidfd: Some(user_pidfd),
+            status: None,
+            session: None,
+            adopted: Some(worker),
+        }
     }
 }
 
@@ -126,6 +250,8 @@ impl PamHandle {
             user: 0,
             user_pidfd: None,
             status: None,
+            session: None,
+            adopted: None,
         }
     }
 }
@@ -196,6 +322,10 @@ impl SessionHandle for PamHandle {
                 Ok(Some(Reply::Step(AuthStep::Authenticated { account })))
             }
             (Sent::Open, Rep::Ok) => Ok(Some(Reply::Opened)),
+            (Sent::Open, Rep::Opened { session, uid }) => {
+                self.session = Some((session, uid));
+                Ok(Some(Reply::Opened))
+            }
             (Sent::Spawn, Rep::Spawned(user)) => {
                 if rfd.is_none() {
                     tracing::warn!("no pidfd for user process {user}; SIGKILL will not reach it");
@@ -215,6 +345,8 @@ impl SessionHandle for PamHandle {
             user,
             user_pidfd,
             status: None,
+            session: self.session,
+            adopted: None,
         }
     }
 
@@ -240,6 +372,14 @@ impl Child for WorkerChild {
         if self.status.is_some() {
             return Ok(self.status);
         }
+        // An adopted worker is not our child: never `waitpid`; its pidfd turns readable when it
+        // exits, and the status is unknown.
+        if let Some(fd) = &self.adopted {
+            if crate::fdstore::readable(fd.as_fd()) {
+                self.status = Some(ExitStatus::Unknown);
+            }
+            return Ok(self.status);
+        }
         let mut st = 0;
         // SAFETY: non-blocking wait on our own child.
         let r = unsafe { libc::waitpid(self.worker, &mut st, libc::WNOHANG) };
@@ -262,26 +402,19 @@ impl Child for WorkerChild {
         // PAM. Without a pidfd there is no safe target: the daemon never signals a bare user pid
         // and never SIGKILLs the worker (PAM would stay open), so the SIGKILL is dropped with an
         // error log and the worker's own SIGTERM forwarding is all that stops the session.
-        // Every other signal goes to the worker, which forwards it.
-        let rc = match signal_target(sig) {
-            SignalTarget::UserPidfd => {
+        // Every other signal goes to the worker, which forwards it: an adopted worker through
+        // its pidfd (its pid is not ours to trust).
+        let rc = match (signal_target(sig), &self.adopted) {
+            (SignalTarget::UserPidfd, _) => {
                 let Some(fd) = &self.user_pidfd else {
                     tracing::error!("no pidfd for user process {}; SIGKILL not sent", self.user);
                     return Ok(());
                 };
-                // SAFETY: pidfd_send_signal(2) on our own pidfd with a NULL siginfo.
-                unsafe {
-                    libc::syscall(
-                        libc::SYS_pidfd_send_signal,
-                        fd.as_raw_fd(),
-                        sig,
-                        std::ptr::null::<libc::siginfo_t>(),
-                        0u32,
-                    )
-                }
+                pidfd_signal(fd.as_fd(), sig)
             }
+            (SignalTarget::Session, Some(fd)) => pidfd_signal(fd.as_fd(), sig),
             // SAFETY: plain kill(2) on the worker, our own child.
-            SignalTarget::Session => i64::from(unsafe { libc::kill(self.worker, sig) }),
+            (SignalTarget::Session, None) => i64::from(unsafe { libc::kill(self.worker, sig) }),
         };
         if rc < 0 {
             let e = io::Error::last_os_error();
@@ -290,6 +423,10 @@ impl Child for WorkerChild {
             }
         }
         Ok(())
+    }
+
+    fn exit_fd(&self) -> Option<RawFd> {
+        self.adopted.as_ref().map(AsRawFd::as_raw_fd)
     }
 }
 
@@ -318,6 +455,7 @@ mod tests {
             pid: 0,
             sent: None,
             spawned: None,
+            session: None,
         };
         let w = h.close().unwrap();
         let (b, _) = recv(peer.as_raw_fd()).unwrap().expect("Close datagram");

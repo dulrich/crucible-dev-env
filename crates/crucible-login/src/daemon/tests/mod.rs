@@ -26,6 +26,8 @@ struct FakeChild {
     pid: i32,
     proc_: Rc<RefCell<Proc>>,
     s: S,
+    /// An adopted worker (not our child): watched through an exit fd.
+    adopted: bool,
 }
 
 /// The process ends with `st` (unless it already has); its session then closes its handle.
@@ -56,6 +58,9 @@ impl Child for FakeChild {
             return Err(SeamError::Other("ECHILD".into()));
         }
         Ok(p.exit)
+    }
+    fn exit_fd(&self) -> Option<RawFd> {
+        self.adopted.then_some(2000 + self.pid)
     }
     fn signal(&mut self, sig: i32) -> Result<(), SeamError> {
         if self.s.borrow().log_waits {
@@ -99,6 +104,10 @@ struct Shared {
     hold: bool,
     /// Log every `try_wait` and signal (for the shutdown order).
     log_waits: bool,
+    /// The active VT the fake reports.
+    active_vt: u32,
+    /// A process holding the session VT, as the fake procfs scan reports it.
+    vt_holder: Option<crate::vt::Holder>,
 }
 
 type S = Rc<RefCell<Shared>>;
@@ -124,6 +133,24 @@ struct FakeHandle {
 
 impl Backend for FakeBackend {
     type Handle = FakeHandle;
+    fn store_session(
+        &mut self,
+        _child: &FakeChild,
+        _chan: std::os::fd::BorrowedFd<'_>,
+        vt: u32,
+    ) -> Result<(), SeamError> {
+        self.s
+            .borrow_mut()
+            .log
+            .push(format!("fdstore: stored vt{vt}"));
+        Ok(())
+    }
+    fn session_running(&mut self) {
+        self.s.borrow_mut().log.push("fdstore: running".into());
+    }
+    fn unstore_session(&mut self) {
+        self.s.borrow_mut().log.push("fdstore: removed".into());
+    }
     fn begin(&mut self, class: Class, user: &str) -> Result<FakeHandle, SeamError> {
         let mut s = self.s.borrow_mut();
         if class == Class::Greeter && s.fail_greeter > 0 {
@@ -257,6 +284,7 @@ impl SessionHandle for FakeHandle {
             pid: 100 + s.procs.len() as i32,
             proc_: p,
             s: self.s.clone(),
+            adopted: false,
         }
     }
     fn close(self) -> Result<FakeChild, SeamError> {
@@ -274,6 +302,7 @@ impl SessionHandle for FakeHandle {
                 ..Proc::default()
             })),
             s: self.s.clone(),
+            adopted: false,
         })
     }
 }
@@ -290,6 +319,13 @@ impl Vt for FakeVt {
     fn activate(&mut self, vt: u32) -> io::Result<()> {
         self.s.borrow_mut().log.push(format!("activate vt{vt}"));
         Ok(())
+    }
+    fn active(&mut self) -> io::Result<u32> {
+        Ok(self.s.borrow().active_vt)
+    }
+    fn holder(&mut self, vt: u32) -> io::Result<Option<crate::vt::Holder>> {
+        self.s.borrow_mut().log.push(format!("holder scan vt{vt}"));
+        Ok(self.s.borrow().vt_holder.clone())
     }
 }
 
@@ -468,4 +504,5 @@ fn assert_all_closed_once(s: &S) {
 mod events;
 mod flow;
 mod logout;
+mod recover;
 mod shutdown;

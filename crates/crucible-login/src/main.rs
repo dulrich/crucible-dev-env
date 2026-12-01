@@ -3,10 +3,15 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use std::os::fd::OwnedFd;
+use std::time::Instant;
+
 use crucible_login::daemon::{Config, Daemon};
+use crucible_login::fdstore::{self, Notify, Restore, Restored, Store};
+use crucible_login::logind::{self, Loginctl};
 use crucible_login::server;
-use crucible_login::vt::RealVt;
-use crucible_login::worker::PamBackend;
+use crucible_login::vt::{self, RealProcfs, RealVt};
+use crucible_login::worker::{PamBackend, WorkerChild};
 
 const USAGE: &str = "\
 cde-login - the CDE login daemon (runs as root; replaces greetd)
@@ -21,6 +26,9 @@ Options:
   --greeter-cmd <cmd>      greeter command (default: \"/opt/cde/bin/crucible greeter --profile /var/lib/cde-greeter\")
   --greeter-vt <n>         greeter VT (default: 7)
   --session-vt <n>         user session VT (default: 8)
+                           Start-up recovery signals only processes in CDE's own login
+                           sessions (through logind); any other process with either VT as
+                           its controlling terminal blocks start-up, named in the journal.
   --ready-timeout <secs>   switch to the session VT after this long without ready (default: 10)
   --runtime-dir <dir>      directory for the greeter socket (default: /run/cde-login)
   -h, --help               show this help
@@ -74,14 +82,90 @@ fn parse(args: &[String]) -> Result<Args, String> {
 
 fn run(args: Args) -> Result<(), String> {
     let mut cfg = args.cfg;
+    let (notify, adopted) = restore(&cfg)?;
+    logind::recover(
+        &mut Loginctl,
+        adopted.as_ref().map(|r| r.record.session.as_str()),
+        &mut std::thread::sleep,
+    )?;
+    // The adopted session sits on the session VT (`restore` checked), so only then is it exempt.
+    let mut vts = vec![cfg.greeter_vt];
+    if adopted.is_none() {
+        vts.push(cfg.session_vt);
+    }
+    vt::clearance(&RealProcfs, &vts)?;
     let (uid, gid) = server::lookup_user(&cfg.greeter_user)
         .map_err(|e| format!("greeter user {:?}: {e}", cfg.greeter_user))?;
     let (listener, path) = server::bind_socket(&args.runtime_dir, uid, gid)
         .map_err(|e| format!("greeter socket in {}: {e}", args.runtime_dir.display()))?;
     cfg.sock_path = path.to_string_lossy().into_owned();
     tracing::info!("cde-login listening on {}", cfg.sock_path);
-    let daemon = Daemon::new(PamBackend, RealVt, cfg);
+    let (store, session) = match adopted {
+        Some(r) => {
+            let store = notify.map(|n| Store::adopted(n, r.state, r.record));
+            let child = WorkerChild::adopted(r.sock, r.worker, r.child);
+            (store, Some((child, r.ready)))
+        }
+        None => (notify.map(Store::new), None),
+    };
+    let mut daemon = Daemon::new(PamBackend::new(store), RealVt, cfg);
+    if let Some((child, chan)) = session {
+        daemon.adopt(child, chan, Instant::now());
+    }
     server::serve(daemon, listener, &path, uid).map_err(|e| format!("serve: {e}"))
+}
+
+/// Takes what a previous run left in the systemd fd store (`LISTEN_*`, honoured only for this
+/// pid) and connects to `$NOTIFY_SOCKET`. A set that is not adoptable is removed from the store
+/// and closed (a live worker sees EOF on its socket); one recorded on another session VT fails
+/// closed and stays stored.
+#[allow(unsafe_code)]
+fn restore(cfg: &Config) -> Result<(Option<Notify>, Option<Restored>), String> {
+    let names = fdstore::listen_names(|k| std::env::var(k).ok(), std::process::id());
+    let notify_path = std::env::var("NOTIFY_SOCKET").ok();
+    for k in [
+        "LISTEN_PID",
+        "LISTEN_FDS",
+        "LISTEN_FDNAMES",
+        "NOTIFY_SOCKET",
+    ] {
+        // SAFETY: still single-threaded; no child may inherit these.
+        unsafe { std::env::remove_var(k) };
+    }
+    // SAFETY: the names were returned for this pid, and nothing has opened fds 3.. since.
+    let fds: Vec<(String, OwnedFd)> = names
+        .map(|n| unsafe { fdstore::take_listen_fds(n) })
+        .unwrap_or_default();
+    let notify = notify_path.and_then(|p| {
+        Notify::connect(&p)
+            .map_err(|e| tracing::warn!("NOTIFY_SOCKET {p}: {e}; sessions are not stored"))
+            .ok()
+    });
+    match fdstore::classify(fds, cfg.session_vt, fdstore::pidfd_alive) {
+        Restore::Nothing => Ok((notify, None)),
+        Restore::VtMismatch { stored, configured } => Err(format!(
+            "the stored session is on VT {stored} but --session-vt is {configured}; not adopting it (the store is kept for a daemon run with the old flag)"
+        )),
+        Restore::Discard { names, reason } => {
+            tracing::warn!(
+                "fd store: not adopting the stored session ({reason}); removing {names:?}"
+            );
+            if let Some(n) = &notify {
+                let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                fdstore::remove_names(n, &names);
+            }
+            Ok((notify, None))
+        }
+        Restore::Adopt(r) => {
+            tracing::info!(
+                "fd store: adopting session {} (uid {}, {:?})",
+                r.record.session,
+                r.record.uid,
+                r.record.phase
+            );
+            Ok((notify, Some(r)))
+        }
+    }
 }
 
 fn main() {

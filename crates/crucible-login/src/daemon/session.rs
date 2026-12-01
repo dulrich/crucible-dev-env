@@ -261,6 +261,12 @@ impl<B: Backend, V: Vt> Daemon<B, V> {
                 Ok(Some(Reply::Spawned)) => {
                     let child = handle.into_child();
                     tracing::info!("session for {account:?} started (pid {})", child.pid());
+                    if let Err(e) =
+                        self.backend
+                            .store_session(&child, ready.as_fd(), self.cfg.session_vt)
+                    {
+                        tracing::warn!("fd store: {e}; the session runs unadopted");
+                    }
                     self.session = UserSession::Starting {
                         run: Running {
                             child,
@@ -302,10 +308,58 @@ impl<B: Backend, V: Vt> Daemon<B, V> {
             run,
             chan: Some(ready),
         };
+        self.backend.session_running();
         let resp = match self.activate(self.cfg.session_vt) {
             Ok(()) => Response::Success,
             Err(e) => error(format!("could not switch to the session VT: {e}")),
         };
         self.answer(resp);
+    }
+}
+
+impl<B: Backend, V: Vt> Daemon<B, V> {
+    /// Adopts a user session a previous daemon run stored (before [`Daemon::start`]): it runs
+    /// with its restored session channel, no greeter is started for it, logins are refused, and
+    /// the VT is never switched, whichever VT is active. A `ready` that arrives late (the record
+    /// said `Starting`) is ignored, and no ready timeout applies.
+    pub fn adopt(
+        &mut self,
+        child: <B::Handle as SessionHandle>::Child,
+        chan: OwnedFd,
+        now: Instant,
+    ) {
+        let active = self
+            .vt
+            .active()
+            .map_or_else(|e| format!("unknown ({e})"), |v| v.to_string());
+        tracing::info!(
+            "adopted the running session on VT {} (worker pid {}); active VT {active}, not switching",
+            self.cfg.session_vt,
+            child.pid()
+        );
+        self.adopted = true;
+        self.backend.session_running();
+        self.session = UserSession::Running {
+            run: Running {
+                child,
+                started: now,
+            },
+            chan: Some(chan),
+        };
+    }
+
+    /// An adopted session ended without a quit notice: its VT must have no holder before a
+    /// greeter is offered; a survivor (or a failed scan) stops the daemon with exit 1 so the
+    /// restarted daemon's start-up recovery deals with it.
+    pub(super) fn adopted_vt_clear(&mut self) -> bool {
+        let vt = self.cfg.session_vt;
+        let why = match self.vt.holder(vt) {
+            Ok(None) => return true,
+            Ok(Some(h)) => format!("adopted session ended but {h}"),
+            Err(e) => format!("adopted session ended; scanning VT {vt} holders: {e}"),
+        };
+        tracing::error!("{why}");
+        self.fatal = Some(why);
+        false
     }
 }

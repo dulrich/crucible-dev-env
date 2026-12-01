@@ -7,7 +7,9 @@
 //!
 //! - `Step(answer)` → `Prompt` | `Authenticated` | `AuthError` | `Error` (the first `Step` starts
 //!   PAM; PAM's push-driven conversation blocks on the next `Step` for each message);
-//! - `Open { vt, env }` → `Ok` | `Error`; `Spawn { cmd, env, target_fd }` (+ the extra fd over
+//! - `Open { vt, env }` → `Opened { session, uid }` (a user worker: its logind session id and
+//!   uid, which the daemon stores for a restarted daemon's adoption) | `Ok` (a greeter worker) |
+//!   `Error`; `Spawn { cmd, env, target_fd }` (+ the extra fd over
 //!   `SCM_RIGHTS`) → `Spawned(pid)` (+ a pidfd for the user process over `SCM_RIGHTS`, absent if
 //!   `pidfd_open` failed) | `Error`; `Close` → the worker closes PAM and exits.
 //!
