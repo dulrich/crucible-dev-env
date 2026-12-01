@@ -1,0 +1,9 @@
+[package]
+name = "fdspike"
+version = "0.0.0"
+edition = "2021"
+
+[dependencies]
+libc = "=0.2.186"
+
+[workspace]

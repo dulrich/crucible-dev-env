@@ -1,0 +1,14 @@
+[pid 19867] FRESH (LISTEN_FDS=0)
+[pid 19867] peer pid 19871, pidfd 4
+[pid 19867] store sock: sendmsg ok=true
+[pid 19867] store ready: sendmsg ok=true
+[pid 19867] store pidfd: sendmsg ok=true
+[pid 20607] RESTORED LISTEN_FDS=3 LISTEN_FDNAMES=pidfd:ready:sock
+[pid 20607] pidfd: signal-0 -> 0 (0 = peer alive and same process)
+[pid 20607] sock: echoed "ping"; ready pipe read 1 byte(s)
+[pid 21030] RESTORED LISTEN_FDS=3 LISTEN_FDNAMES=pidfd:ready:sock
+[pid 21030] pidfd: signal-0 -> 0 (0 = peer alive and same process)
+[pid 21030] sock: echoed "ping"; ready pipe read 1 byte(s)
+[pid 21493] RESTORED LISTEN_FDS=3 LISTEN_FDNAMES=pidfd:ready:sock
+[pid 21493] pidfd: signal-0 -> 0 (0 = peer alive and same process)
+[pid 21493] sock: echoed "ping"; ready pipe read 1 byte(s)
