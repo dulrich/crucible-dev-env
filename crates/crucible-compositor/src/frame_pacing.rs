@@ -19,7 +19,7 @@
 //! resolves the updates it included only when no frame is pending or queued, at the next refresh
 //! boundary. The deadline timer is armed only while the registry is non-empty.
 //!
-//! The decision logic ([`Registry`], [`FrameSlots`], [`timer_plan`]) is Smithay-free and unit
+//! The decision logic ([`Registry`], [`FrameSlots`], the deadline timer's arming) is Smithay-free and unit
 //! tested; the Smithay glue on [`CrucibleState`] signals barriers, sends feedback events and calls
 //! `blocker_cleared` once per affected client.
 
@@ -220,43 +220,170 @@ impl<S: PartialEq + Clone, B: PartialEq, F> Registry<S, B, F> {
     }
 }
 
-/// Per-output side record mirroring Smithay's DRM frame slots (`queue_frame` /
-/// `frame_submitted` / `clear`), plus an empty render's held record.
+/// The id of one queued DRM frame: the frame's Smithay user data, so `frame_submitted` names the
+/// frame that flipped. Drawn from one compositor-wide counter that is never reset (shared by every
+/// surface, so it is monotonic per surface too); a [`PresentGate`](crate::present_gate::PresentGate)
+/// arm's floor is the counter's next value at arm time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FrameId(pub u64);
+
+/// The compositor-wide [`FrameId`] counter.
+#[derive(Debug, Default)]
+pub struct FrameIds {
+    next: u64,
+}
+
+impl FrameIds {
+    /// Assigns the next id.
+    pub fn next_id(&mut self) -> FrameId {
+        let id = FrameId(self.next);
+        self.next += 1;
+        id
+    }
+
+    /// The id the next queued frame will get (an arm's floor).
+    #[must_use]
+    pub fn floor(&self) -> FrameId {
+        FrameId(self.next)
+    }
+}
+
+/// What Smithay's `frame_submitted` returned for a completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Submitted {
+    /// `Ok(Some(id))`: the pending frame `id` flipped.
+    Flipped(FrameId),
+    /// `Ok(None)`: nothing was pending.
+    Nothing,
+    /// `Err`: the pending frame flipped, and its queued successor failed to submit and was lost.
+    Failed,
+}
+
+/// What [`FrameSlots::complete`] decided.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Completion {
+    /// The frame that reached the screen, if the mirror held it.
+    pub presented: Option<(FrameId, FrameRecord)>,
+    /// A stale completion (slots emptied under an in-flight flip) was absorbed: nothing was
+    /// presented; the caller resets the compositor's buffers so the next render repaints in full.
+    pub absorbed: bool,
+    /// The outcome contradicts the mirror (the caller asserts and warns); the mirror resynchronised.
+    pub breach: bool,
+}
+
+/// Per-output mirror of Smithay's two DRM frame slots (`queue_frame` / `frame_submitted` /
+/// `clear`), each holding the frame's [`FrameId`] and [`FrameRecord`], plus an empty render's held
+/// record.
+///
+/// **Unconfirmed**: an operation that may have emptied Smithay's slots while the mirror was
+/// non-empty (a successful DPMS-off `clear()`, `initialize_output` on another CRTC of the device,
+/// the device reset, a CRTC reused after its surface was dropped mid-flip) leaves the mirror
+/// unconfirmed. Nothing is queued then, and the next completion settles it exactly: `Flipped` of
+/// the pending id or `Failed` mean the slots were intact; `Nothing` means they were emptied and
+/// this is the in-flight flip's stale completion, absorbed with nothing presented.
 #[derive(Debug, Default)]
 pub struct FrameSlots {
     /// Submitted, waiting for its flip.
-    pending: Option<FrameRecord>,
+    pending: Option<(FrameId, FrameRecord)>,
     /// Queued behind `pending`; a later queue replaces it.
-    queued: Option<FrameRecord>,
+    queued: Option<(FrameId, FrameRecord)>,
     /// Included by an empty render with nothing pending or queued: resolved at the next refresh.
     held: Option<FrameRecord>,
+    /// Smithay's slots may have been emptied under an in-flight flip (see the type docs).
+    unconfirmed: bool,
 }
 
 impl FrameSlots {
-    /// A frame carrying `record` was queued successfully. With nothing pending Smithay submits
-    /// it at once; otherwise it replaces any queued frame. The replacement's record was selected
-    /// from the registry, so it already holds every entry of the replaced record it still
-    /// includes; the replaced record's other entries stay registered, unresolved.
-    pub fn queued(&mut self, record: FrameRecord) {
-        if self.pending.is_none() {
-            self.pending = Some(record);
-        } else {
-            self.queued = Some(record);
+    /// A mirror for a surface created on a CRTC whose previous surface was dropped with a flip in
+    /// flight: that flip's completion is still outstanding and is absorbed when it arrives.
+    #[must_use]
+    pub fn awaiting_stale() -> Self {
+        Self {
+            unconfirmed: true,
+            ..Self::default()
         }
     }
 
-    /// The pending frame flipped: returns its record and submits the queued one (as Smithay's
-    /// `frame_submitted` does).
-    pub fn flipped(&mut self) -> Option<FrameRecord> {
-        let flipped = self.pending.take();
-        self.pending = self.queued.take();
-        flipped
+    /// Whether the mirror is unconfirmed (queue nothing until the next completion).
+    #[must_use]
+    pub fn is_unconfirmed(&self) -> bool {
+        self.unconfirmed
     }
 
-    /// Whether a frame is pending or queued.
+    /// A frame `id` carrying `record` was queued successfully. With nothing pending Smithay submits
+    /// it at once; otherwise it replaces any queued frame. The replacement's record was selected
+    /// from the registry, so it already holds every entry of the replaced record it still
+    /// includes; the replaced record's other entries stay registered, unresolved.
+    pub fn queued(&mut self, id: FrameId, record: FrameRecord) {
+        debug_assert!(!self.unconfirmed, "queued on an unconfirmed mirror");
+        if self.pending.is_none() {
+            self.pending = Some((id, record));
+        } else {
+            self.queued = Some((id, record));
+        }
+    }
+
+    /// A completion arrived with `outcome` (see the type docs and [`Completion`]).
+    pub fn complete(&mut self, outcome: Submitted) -> Completion {
+        let unconfirmed = std::mem::take(&mut self.unconfirmed);
+        let pending_id = self.pending.as_ref().map(|(id, _)| *id);
+        match outcome {
+            // The pending frame flipped (also when unconfirmed: `Err` implies a pending frame, so
+            // the slots were intact); its queued successor was lost (B2).
+            Submitted::Failed => {
+                self.queued = None;
+                Completion {
+                    presented: self.pending.take(),
+                    ..Completion::default()
+                }
+            }
+            Submitted::Flipped(id) if pending_id == Some(id) => {
+                let presented = self.pending.take();
+                self.pending = self.queued.take();
+                Completion {
+                    presented,
+                    ..Completion::default()
+                }
+            }
+            Submitted::Nothing if unconfirmed => {
+                self.pending = None;
+                self.queued = None;
+                Completion {
+                    absorbed: true,
+                    ..Completion::default()
+                }
+            }
+            Submitted::Nothing if pending_id.is_none() && self.queued.is_none() => {
+                Completion::default()
+            }
+            // Breach: present the record `id` names if the mirror holds it, drop the rest.
+            Submitted::Flipped(id) => {
+                let presented = [self.pending.take(), self.queued.take()]
+                    .into_iter()
+                    .flatten()
+                    .find(|(held, _)| *held == id);
+                Completion {
+                    presented,
+                    breach: true,
+                    ..Completion::default()
+                }
+            }
+            Submitted::Nothing => {
+                self.pending = None;
+                self.queued = None;
+                Completion {
+                    breach: true,
+                    ..Completion::default()
+                }
+            }
+        }
+    }
+
+    /// Whether a frame is pending or queued, or the mirror is unconfirmed (render reschedules on
+    /// the completion either way).
     #[must_use]
     pub fn has_frame(&self) -> bool {
-        self.pending.is_some() || self.queued.is_some()
+        self.pending.is_some() || self.queued.is_some() || self.unconfirmed
     }
 
     /// An empty render included `record`: it is held for the next refresh boundary only when no
@@ -282,45 +409,66 @@ impl FrameSlots {
         self.held.take()
     }
 
-    /// Smithay dropped its pending and queued frames (`clear`, a failed flip): forget them; their
-    /// updates stay registered.
-    pub fn clear(&mut self) {
-        *self = Self::default();
+    /// A successful DPMS-off `clear()`: Smithay dropped both slots and the scanout. The queued
+    /// record and the held record are forgotten at once; a pending record is kept unconfirmed, so
+    /// its flip's completion is absorbed. The updates stay registered.
+    pub fn cleared(&mut self) {
+        self.queued = None;
+        self.held = None;
+        if self.pending.is_some() {
+            self.unconfirmed = true;
+        }
+    }
+
+    /// An operation that may have emptied Smithay's slots and replaced the scanout of this CRTC
+    /// (`initialize_output` of another CRTC of the device, the device reset): a non-empty mirror
+    /// becomes unconfirmed (an empty one has no flip in flight), and the held record is
+    /// invalidated. The updates stay registered.
+    pub fn slots_may_be_cleared(&mut self) {
+        self.held = None;
+        if self.pending.is_some() || self.queued.is_some() {
+            self.unconfirmed = true;
+        }
+    }
+
+    /// Whether the mirror is non-empty, i.e. a completion is still outstanding on the CRTC (a
+    /// surface dropped in this state leaves it to the CRTC's next surface).
+    #[must_use]
+    pub fn completion_outstanding(&self) -> bool {
+        self.pending.is_some() || self.queued.is_some() || self.unconfirmed
     }
 }
 
-/// The deadline timer's state.
-#[derive(Debug, Default)]
-enum TimerState {
-    /// No timer source.
-    #[default]
-    Idle,
-    /// A timer source is inserted.
-    Armed(RegistrationToken),
-    /// Its callback is running (it re-arms or drops itself on return).
-    Firing(RegistrationToken),
+/// The deadline timer's source token: present exactly while a timer source is inserted. The
+/// callback takes it (its source is dropped on return) and re-syncs, which re-arms a fresh source
+/// while updates remain; generic so the arming discipline is unit-testable.
+#[derive(Debug)]
+struct DeadlineTimer<T>(Option<T>);
+
+impl<T> Default for DeadlineTimer<T> {
+    fn default() -> Self {
+        Self(None)
+    }
 }
 
-/// What to do with the deadline timer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TimerPlan {
-    /// Insert a timer source.
-    Arm,
-    /// Remove the timer source.
-    Disarm,
-    /// Leave it as it is.
-    Keep,
-}
+impl<T> DeadlineTimer<T> {
+    /// Arms (`insert`) when the registry is non-empty and nothing is armed; disarms (`remove`)
+    /// when it emptied.
+    fn sync(&mut self, registry_empty: bool, insert: impl FnOnce() -> T, remove: impl FnOnce(T)) {
+        match (self.0.is_some(), registry_empty) {
+            (false, false) => self.0 = Some(insert()),
+            (true, true) => {
+                if let Some(token) = self.0.take() {
+                    remove(token);
+                }
+            }
+            _ => {}
+        }
+    }
 
-/// The timer decision: armed exactly while the registry is non-empty; while the callback runs
-/// it decides itself.
-#[must_use]
-pub fn timer_plan(armed: bool, firing: bool, registry_empty: bool) -> TimerPlan {
-    match (firing, armed, registry_empty) {
-        (true, _, _) => TimerPlan::Keep,
-        (false, false, false) => TimerPlan::Arm,
-        (false, true, true) => TimerPlan::Disarm,
-        _ => TimerPlan::Keep,
+    /// The callback fired: its source is dropped when it returns `Drop`.
+    fn fired(&mut self) {
+        self.0 = None;
     }
 }
 
@@ -328,7 +476,9 @@ pub fn timer_plan(armed: bool, firing: bool, registry_empty: bool) -> TimerPlan 
 #[derive(Debug, Default)]
 pub struct FramePacing {
     registry: Registry<WlSurface, Barrier, PresentationFeedbackCallback>,
-    timer: TimerState,
+    timer: DeadlineTimer<RegistrationToken>,
+    /// The compositor-wide DRM [`FrameId`] counter (udev; never reset).
+    frame_ids: FrameIds,
 }
 
 impl FramePacing {
@@ -340,6 +490,32 @@ impl FramePacing {
     ) -> FrameRecord {
         self.registry.select(|s| states.element_was_presented(s))
     }
+
+    /// Assigns the next [`FrameId`] (a frame about to be queued).
+    pub fn next_frame_id(&mut self) -> FrameId {
+        self.frame_ids.next_id()
+    }
+
+    /// The next [`FrameId`] to be assigned: a gate arm's floor.
+    #[must_use]
+    pub fn frame_id_floor(&self) -> FrameId {
+        self.frame_ids.floor()
+    }
+}
+
+/// An output's frame duration from its current mode (`None` without a mode or with a zero or
+/// negative refresh).
+#[must_use]
+pub fn output_frame_duration(output: &Output) -> Option<Duration> {
+    output
+        .current_mode()
+        .and_then(|mode| frame_duration_from_mhz(mode.refresh))
+}
+
+/// The frame duration of a refresh rate in mHz (`None` unless positive).
+#[must_use]
+pub fn frame_duration_from_mhz(refresh_mhz: i32) -> Option<Duration> {
+    (refresh_mhz > 0).then(|| Duration::from_secs_f64(1_000f64 / f64::from(refresh_mhz)))
 }
 
 /// How a presentation is reported: output, time, refresh, sequence and flags.
@@ -354,6 +530,21 @@ pub struct Presented<'a> {
     pub seq: u64,
     /// Presentation flags (none on winit).
     pub flags: wp_presentation_feedback::Kind,
+}
+
+impl<'a> Presented<'a> {
+    /// A presentation with no vblank behind it (winit's submit, a held record at the refresh
+    /// boundary): sequence 0, no flags, the refresh from `frame` when known.
+    #[must_use]
+    pub fn unsynced(output: &'a Output, time: Duration, frame: Option<Duration>) -> Self {
+        Self {
+            output,
+            time,
+            refresh: frame.map_or(Refresh::Unknown, Refresh::fixed),
+            seq: 0,
+            flags: wp_presentation_feedback::Kind::empty(),
+        }
+    }
 }
 
 type SmithayResolution = Resolution<WlSurface, Barrier, PresentationFeedbackCallback>;
@@ -441,62 +632,41 @@ impl<B: Backend + 'static> CrucibleState<B> {
 
     /// Arms the deadline timer when the registry became non-empty, removes it when it emptied.
     fn frame_pacing_sync_timer(&mut self) {
-        let (armed, firing) = match self.frame_pacing.timer {
-            TimerState::Idle => (false, false),
-            TimerState::Armed(_) => (true, false),
-            TimerState::Firing(_) => (true, true),
-        };
-        match timer_plan(armed, firing, self.frame_pacing.registry.is_empty()) {
-            TimerPlan::Arm => {
-                let now: Duration = self.clock.now().into();
-                let wait = self
-                    .frame_pacing
-                    .registry
-                    .next_deadline()
-                    .map_or(DEADLINE, |d| d.saturating_sub(now));
-                let token = self
-                    .handle
+        let empty = self.frame_pacing.registry.is_empty();
+        let now: Duration = self.clock.now().into();
+        let wait = self
+            .frame_pacing
+            .registry
+            .next_deadline()
+            .map_or(DEADLINE, |d| {
+                d.saturating_sub(now).max(Duration::from_millis(1))
+            });
+        let handle = self.handle.clone();
+        self.frame_pacing.timer.sync(
+            empty,
+            || {
+                handle
                     .insert_source(Timer::from_duration(wait), |_, _, data| {
                         data.frame_pacing_deadline()
                     })
-                    .expect("failed to insert the frame-pacing deadline timer");
-                self.frame_pacing.timer = TimerState::Armed(token);
-            }
-            TimerPlan::Disarm => {
-                if let TimerState::Armed(token) = std::mem::take(&mut self.frame_pacing.timer) {
-                    self.handle.remove(token);
-                }
-            }
-            TimerPlan::Keep => {}
-        }
+                    .expect("failed to insert the frame-pacing deadline timer")
+            },
+            |token| handle.remove(token),
+        );
     }
 
-    /// The deadline timer fired: resolve expired and dead updates, then re-arm or drop.
+    /// The deadline timer fired: resolve expired and dead updates; this source is dropped and the
+    /// re-sync arms a fresh one while updates remain.
     fn frame_pacing_deadline(&mut self) -> TimeoutAction {
-        let token = match std::mem::take(&mut self.frame_pacing.timer) {
-            TimerState::Armed(token) | TimerState::Firing(token) => token,
-            TimerState::Idle => return TimeoutAction::Drop,
-        };
-        self.frame_pacing.timer = TimerState::Firing(token);
+        self.frame_pacing.timer.fired();
         let now: Duration = self.clock.now().into();
         let mut res = self.frame_pacing.registry.expire(now);
         let dead = self.frame_pacing.registry.drop_dead(|s| s.alive());
         res.release.extend(dead.release);
         res.discarded.extend(dead.discarded);
         self.frame_pacing_apply(res, None);
-        let now: Duration = self.clock.now().into();
-        match self.frame_pacing.registry.next_deadline() {
-            Some(deadline) => {
-                self.frame_pacing.timer = TimerState::Armed(token);
-                TimeoutAction::ToDuration(
-                    deadline.saturating_sub(now).max(Duration::from_millis(1)),
-                )
-            }
-            None => {
-                self.frame_pacing.timer = TimerState::Idle;
-                TimeoutAction::Drop
-            }
-        }
+        self.frame_pacing_sync_timer();
+        TimeoutAction::Drop
     }
 }
 
@@ -603,13 +773,29 @@ mod tests {
         assert_eq!(res.discarded, vec!["f1"]);
     }
 
+    fn id(n: u64) -> FrameId {
+        FrameId(n)
+    }
+
+    fn rec(seqs: &[u64]) -> FrameRecord {
+        FrameRecord(seqs.to_vec())
+    }
+
+    fn presented(c: &Completion) -> Option<FrameId> {
+        c.presented.as_ref().map(|(id, _)| *id)
+    }
+
     #[test]
     fn queue_without_pending_submits_and_flip_returns_it() {
         let mut slots = FrameSlots::default();
-        slots.queued(FrameRecord(vec![1]));
+        slots.queued(id(0), rec(&[1]));
         assert!(slots.has_frame());
-        assert_eq!(slots.flipped(), Some(FrameRecord(vec![1])));
+        let c = slots.complete(Submitted::Flipped(id(0)));
+        assert_eq!(c.presented, Some((id(0), rec(&[1]))));
+        assert!(!c.breach && !c.absorbed);
         assert!(!slots.has_frame());
+        // A completion over an empty confirmed mirror is a no-op, not a breach.
+        assert_eq!(slots.complete(Submitted::Nothing), Completion::default());
     }
 
     #[test]
@@ -618,47 +804,231 @@ mod tests {
         r.register(1, Some("b1"), vec![], T0);
         r.register(2, Some("b2"), vec![], T0);
         let mut slots = FrameSlots::default();
-        slots.queued(FrameRecord(vec![])); // pending
-        slots.queued(r.select(|_| true)); // queued: both surfaces
+        slots.queued(id(0), rec(&[])); // pending
+        slots.queued(id(1), r.select(|_| true)); // queued: both surfaces
         // Replacement renders only surface 1: it keeps 1, surface 2 stays registered.
-        slots.queued(r.select(|s| *s == 1));
-        assert_eq!(slots.flipped(), Some(FrameRecord(vec![])));
-        let rec = slots.flipped().expect("the replacement was submitted");
-        let res = r.present(&rec);
+        slots.queued(id(2), r.select(|s| *s == 1));
+        assert_eq!(
+            presented(&slots.complete(Submitted::Flipped(id(0)))),
+            Some(id(0))
+        );
+        let (_, record) = slots
+            .complete(Submitted::Flipped(id(2)))
+            .presented
+            .expect("the replacement was submitted");
+        let res = r.present(&record);
         assert_eq!(res.release, vec![(1, "b1")]);
         assert_eq!(r.select(|_| true), FrameRecord(vec![1]));
     }
 
     #[test]
+    fn failed_submit_presents_the_flipped_frame_and_drops_its_lost_successor() {
+        // Submit A, queue B, queue C (replaces B), A flips (C submitted), queue D; `Err` at C's
+        // vblank: C flipped and is presented, D was lost, B is never presented.
+        let mut slots = FrameSlots::default();
+        slots.queued(id(0), rec(&[10]));
+        slots.queued(id(1), rec(&[11]));
+        slots.queued(id(2), rec(&[12]));
+        assert_eq!(
+            presented(&slots.complete(Submitted::Flipped(id(0)))),
+            Some(id(0))
+        );
+        slots.queued(id(3), rec(&[13]));
+        let c = slots.complete(Submitted::Failed);
+        assert_eq!(c.presented, Some((id(2), rec(&[12]))));
+        assert!(!c.breach);
+        assert!(
+            !slots.has_frame(),
+            "D is dropped; its updates stay registered"
+        );
+    }
+
+    #[test]
+    fn flip_promotes_the_queued_frame_and_a_mismatch_resynchronises() {
+        let mut slots = FrameSlots::default();
+        slots.queued(id(0), rec(&[1]));
+        slots.queued(id(1), rec(&[2]));
+        assert_eq!(
+            presented(&slots.complete(Submitted::Flipped(id(0)))),
+            Some(id(0))
+        );
+        assert!(slots.has_frame(), "the queued frame is pending now");
+        assert_eq!(
+            presented(&slots.complete(Submitted::Flipped(id(1)))),
+            Some(id(1))
+        );
+        // A mismatched id: breach; the held record it names presents, the rest are dropped.
+        slots.queued(id(2), rec(&[3]));
+        slots.queued(id(3), rec(&[4]));
+        let c = slots.complete(Submitted::Flipped(id(3)));
+        assert!(c.breach);
+        assert_eq!(presented(&c), Some(id(3)));
+        assert!(!slots.has_frame());
+        // `Ok(None)` over a confirmed non-empty mirror: breach, cleared, nothing presented.
+        slots.queued(id(4), rec(&[5]));
+        let c = slots.complete(Submitted::Nothing);
+        assert!(c.breach && c.presented.is_none() && !c.absorbed);
+        assert!(!slots.has_frame());
+    }
+
+    #[test]
+    fn a_stale_completion_after_dpms_off_is_absorbed_then_rendering_resumes() {
+        let mut slots = FrameSlots::default();
+        slots.queued(id(0), rec(&[1]));
+        slots.queued(id(1), rec(&[2]));
+        slots.cleared(); // DPMS off with a flip in flight; the queued frame is gone at once
+        assert!(slots.is_unconfirmed() && slots.has_frame());
+        // (wake) the in-flight flip's completion finds Smithay's slots empty: absorbed.
+        let c = slots.complete(Submitted::Nothing);
+        assert!(c.absorbed && !c.breach && c.presented.is_none());
+        assert!(!slots.is_unconfirmed() && !slots.has_frame());
+        // The next (full) render queues and presents normally.
+        slots.queued(id(2), rec(&[1, 2]));
+        assert_eq!(
+            presented(&slots.complete(Submitted::Flipped(id(2)))),
+            Some(id(2))
+        );
+        // `Err` on an unconfirmed surface: the slots were intact; the pending frame presents.
+        slots.queued(id(3), rec(&[3]));
+        slots.queued(id(4), rec(&[4]));
+        slots.slots_may_be_cleared();
+        let c = slots.complete(Submitted::Failed);
+        assert_eq!(presented(&c), Some(id(3)));
+        assert!(!c.breach && !slots.has_frame());
+    }
+
+    #[test]
+    fn a_surface_on_a_crtc_dropped_mid_flip_absorbs_the_old_completion() {
+        let mut old = FrameSlots::default();
+        old.queued(id(0), rec(&[1]));
+        assert!(old.completion_outstanding());
+        // The device remembers the CRTC; its next surface starts awaiting the stale completion.
+        let mut slots = FrameSlots::awaiting_stale();
+        assert!(slots.is_unconfirmed() && slots.has_frame());
+        let c = slots.complete(Submitted::Nothing);
+        assert!(c.absorbed && c.presented.is_none() && !c.breach);
+        slots.queued(id(1), rec(&[2]));
+        assert_eq!(
+            presented(&slots.complete(Submitted::Flipped(id(1)))),
+            Some(id(1))
+        );
+    }
+
+    #[test]
+    fn initialize_output_elsewhere_marks_and_the_next_completion_settles_it() {
+        // The lower-bandwidth retry did not run: the slots were intact.
+        let mut slots = FrameSlots::default();
+        slots.queued(id(0), rec(&[1]));
+        slots.queued(id(1), rec(&[2]));
+        slots.slots_may_be_cleared();
+        assert!(slots.is_unconfirmed());
+        assert_eq!(
+            presented(&slots.complete(Submitted::Flipped(id(0)))),
+            Some(id(0))
+        );
+        assert!(!slots.is_unconfirmed());
+        assert_eq!(
+            presented(&slots.complete(Submitted::Flipped(id(1)))),
+            Some(id(1))
+        );
+        // The retry ran: the slots were emptied, the in-flight completion is absorbed.
+        slots.queued(id(2), rec(&[3]));
+        slots.slots_may_be_cleared();
+        let c = slots.complete(Submitted::Nothing);
+        assert!(c.absorbed && c.presented.is_none() && !c.breach);
+    }
+
+    #[test]
+    fn an_empty_mirror_is_never_marked() {
+        let mut slots = FrameSlots::default();
+        slots.slots_may_be_cleared();
+        slots.cleared();
+        assert!(!slots.is_unconfirmed() && !slots.has_frame());
+        assert!(!slots.completion_outstanding());
+    }
+
+    #[test]
+    fn held_records_are_invalidated_by_slot_clearing_operations() {
+        let mut r = Reg::default();
+        r.register(1, Some("b1"), vec![], T0);
+        // `initialize_output` on another CRTC of the device.
+        let mut slots = FrameSlots::default();
+        slots.rendered_empty(r.select(|_| true));
+        slots.slots_may_be_cleared();
+        assert_eq!(slots.take_held(), None);
+        assert!(!slots.is_unconfirmed(), "an empty mirror is not marked");
+        assert_eq!(r.select(|_| true), rec(&[0]), "the update stays registered");
+        // DPMS off before the refresh callback: nothing is reported presented.
+        slots.rendered_empty(r.select(|_| true));
+        slots.cleared();
+        assert_eq!(slots.take_held(), None);
+        assert!(!r.is_empty());
+    }
+
+    #[test]
     fn empty_render_holds_only_with_nothing_pending() {
         let mut slots = FrameSlots::default();
-        slots.queued(FrameRecord(vec![7]));
-        slots.rendered_empty(FrameRecord(vec![1]));
+        slots.queued(id(0), rec(&[7]));
+        slots.rendered_empty(rec(&[1]));
         assert_eq!(slots.take_held(), None);
-        slots.flipped();
-        slots.rendered_empty(FrameRecord(vec![1]));
-        slots.rendered_empty(FrameRecord(vec![1, 2]));
-        assert_eq!(slots.take_held(), Some(FrameRecord(vec![1, 2])));
+        slots.complete(Submitted::Flipped(id(0)));
+        slots.rendered_empty(rec(&[1]));
+        slots.rendered_empty(rec(&[1, 2]));
+        assert_eq!(slots.take_held(), Some(rec(&[1, 2])));
+        assert_eq!(slots.take_held(), None);
+        // Nothing is held while unconfirmed either.
+        let mut slots = FrameSlots::awaiting_stale();
+        slots.rendered_empty(rec(&[1]));
         assert_eq!(slots.take_held(), None);
     }
 
     #[test]
-    fn clear_forgets_frames() {
-        let mut slots = FrameSlots::default();
-        slots.queued(FrameRecord(vec![1]));
-        slots.queued(FrameRecord(vec![2]));
-        slots.clear();
-        assert!(!slots.has_frame());
-        assert_eq!(slots.flipped(), None);
+    fn frame_ids_are_monotonic_and_the_floor_is_the_next_one() {
+        let mut ids = FrameIds::default();
+        assert_eq!(ids.floor(), id(0));
+        assert_eq!(ids.next_id(), id(0));
+        assert_eq!(ids.next_id(), id(1));
+        assert_eq!(ids.floor(), id(2));
     }
 
     #[test]
-    fn timer_is_armed_exactly_while_registry_is_non_empty() {
-        assert_eq!(timer_plan(false, false, false), TimerPlan::Arm);
-        assert_eq!(timer_plan(false, false, true), TimerPlan::Keep);
-        assert_eq!(timer_plan(true, false, true), TimerPlan::Disarm);
-        assert_eq!(timer_plan(true, false, false), TimerPlan::Keep);
-        // The firing callback decides itself.
-        assert_eq!(timer_plan(true, true, true), TimerPlan::Keep);
+    fn timer_rearms_after_a_fire_and_a_nested_registration_leaves_one_source() {
+        use std::cell::Cell;
+        let inserted = Cell::new(0u32);
+        let removed = Cell::new(0u32);
+        let insert = || {
+            inserted.set(inserted.get() + 1);
+            inserted.get()
+        };
+        let mut t = DeadlineTimer::default();
+        t.sync(true, insert, |_| removed.set(removed.get() + 1));
+        assert_eq!(inserted.get(), 0, "an empty registry arms nothing");
+        t.sync(false, insert, |_| removed.set(removed.get() + 1));
+        t.sync(false, insert, |_| removed.set(removed.get() + 1));
+        assert_eq!(inserted.get(), 1, "armed exactly once");
+        // The callback fires with updates still pending; during expiry a `blocker_cleared`
+        // commit registers another update and syncs (arming a fresh source), then the
+        // callback's own re-sync keeps it: one live source.
+        t.fired();
+        t.sync(false, insert, |_| removed.set(removed.get() + 1));
+        t.sync(false, insert, |_| removed.set(removed.get() + 1));
+        assert_eq!(inserted.get(), 2);
+        assert_eq!(t.0, Some(2));
+        // A fire with nothing left re-arms nothing.
+        t.fired();
+        t.sync(true, insert, |_| removed.set(removed.get() + 1));
+        assert_eq!((inserted.get(), removed.get()), (2, 0));
+        // Emptying while armed removes the source.
+        t.sync(false, insert, |_| removed.set(removed.get() + 1));
+        t.sync(true, insert, |_| removed.set(removed.get() + 1));
+        assert_eq!((inserted.get(), removed.get(), t.0), (3, 1, None));
+    }
+
+    #[test]
+    fn an_invalid_refresh_has_no_frame_duration() {
+        assert_eq!(frame_duration_from_mhz(0), None);
+        assert_eq!(frame_duration_from_mhz(-1), None);
+        let d = frame_duration_from_mhz(60_000).expect("60 Hz");
+        assert!(d > Duration::from_micros(16_600) && d < Duration::from_micros(16_700));
     }
 }

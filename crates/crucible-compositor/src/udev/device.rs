@@ -69,9 +69,12 @@ pub(super) struct BackendData {
     pub drm_output_manager: DrmOutputManager<
         GbmAllocator<DrmDeviceFd>,
         GbmFramebufferExporter<DrmDeviceFd>,
-        (),
+        crate::frame_pacing::FrameId,
         DrmDeviceFd,
     >,
+    /// CRTCs whose surface was dropped with a page-flip completion outstanding: the CRTC's next
+    /// surface starts with an unconfirmed frame mirror and absorbs it (cleared on delivery).
+    pub outstanding: std::collections::HashSet<crtc::Handle>,
     /// Tracks connector connect/disconnect across `scan_connectors` calls.
     pub drm_scanner: DrmScanner,
     /// The render node for this device, if it has one (else rendering falls back to the primary).
@@ -347,6 +350,7 @@ impl CrucibleState<UdevData> {
                 render_node,
                 surfaces: HashMap::new(),
                 pending: HashMap::new(),
+                outstanding: Default::default(),
             },
         );
 

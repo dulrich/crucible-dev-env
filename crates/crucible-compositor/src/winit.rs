@@ -30,14 +30,11 @@ use smithay::{
     },
     output::{Mode, Output, PhysicalProperties, Subpixel},
     reexports::{
-        calloop::EventLoop,
-        wayland_protocols::wp::presentation_time::server::wp_presentation_feedback,
-        wayland_server::Display, winit::event_loop::pump_events::PumpStatus,
+        calloop::EventLoop, wayland_server::Display, winit::event_loop::pump_events::PumpStatus,
     },
     utils::Transform,
-    wayland::{
-        dmabuf::{DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
-        presentation::Refresh,
+    wayland::dmabuf::{
+        DmabufFeedbackBuilder, DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier,
     },
 };
 use tracing::{error, info, warn};
@@ -376,18 +373,14 @@ pub fn run_winit_mode(greeter: Option<crate::greeter::GreeterSetup>) -> i32 {
                 // Plan 56: a successful swap (or an undamaged frame, already on screen) presents
                 // the registered updates it included, at the monotonic submit time.
                 if let Some(record) = pacing_record {
-                    let refresh = output.current_mode().map_or(Refresh::Unknown, |mode| {
-                        Refresh::fixed(Duration::from_secs_f64(1_000f64 / mode.refresh as f64))
-                    });
+                    let now = state.clock.now().into();
                     state.frame_pacing_present(
                         &record,
-                        crate::frame_pacing::Presented {
-                            output: &output,
-                            time: state.clock.now().into(),
-                            refresh,
-                            seq: 0,
-                            flags: wp_presentation_feedback::Kind::empty(),
-                        },
+                        crate::frame_pacing::Presented::unsynced(
+                            &output,
+                            now,
+                            crate::frame_pacing::output_frame_duration(&output),
+                        ),
                     );
                 }
             }

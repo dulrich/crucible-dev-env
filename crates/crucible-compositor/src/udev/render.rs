@@ -30,16 +30,20 @@ use smithay::{
 use tracing::{debug, error, warn};
 
 use crate::{
+    frame_pacing::{FrameId, FrameRecord, Presented, Submitted, output_frame_duration},
     render::{frame_elements, frame_view},
     state::{CrucibleState, send_dmabuf_feedback, update_primary_scanout_output},
 };
 
 use super::UdevData;
-use super::output::{FlipAction, UdevOutputId, output_for};
+use super::output::{UdevOutputId, output_for};
+
+/// The repaint interval used when an output reports no valid refresh.
+const FALLBACK_FRAME: Duration = Duration::from_micros(16_667);
 
 impl CrucibleState<UdevData> {
-    /// Handles a completed page-flip (VBlank): delivers presentation feedback and schedules the next
-    /// frame.
+    /// Handles a completed page-flip (VBlank): settles the frame mirror, delivers presentation
+    /// feedback and gate reports, and schedules the next frame.
     pub(super) fn frame_finish(
         &mut self,
         dev_id: DrmNode,
@@ -50,10 +54,14 @@ impl CrucibleState<UdevData> {
             error!("Trying to finish frame on non-existent backend {}", dev_id);
             return;
         };
-        let Some(surface) = device_backend.surfaces.get_mut(&crtc) else {
-            error!("Trying to finish frame on non-existent crtc {:?}", crtc);
+        if !device_backend.surfaces.contains_key(&crtc) {
+            // The completion of a surface dropped mid-flip: delivered, so the CRTC's next
+            // surface has nothing outstanding to absorb.
+            if !device_backend.outstanding.remove(&crtc) {
+                error!("Trying to finish frame on non-existent crtc {:?}", crtc);
+            }
             return;
-        };
+        }
 
         let Some(output) = output_for(
             &self.space,
@@ -64,13 +72,8 @@ impl CrucibleState<UdevData> {
         ) else {
             return;
         };
-
-        let Some(frame_duration) = output
-            .current_mode()
-            .map(|mode| Duration::from_secs_f64(1_000f64 / mode.refresh as f64))
-        else {
-            return;
-        };
+        // An invalid refresh never suppresses the completion: only the refresh is unknown.
+        let frame_duration = output_frame_duration(&output);
 
         // Derive the presentation clock + flags from the VBlank metadata.
         let tp = metadata.as_ref().and_then(|metadata| match metadata.time {
@@ -89,58 +92,45 @@ impl CrucibleState<UdevData> {
             (self.clock.now(), wp_presentation_feedback::Kind::Vsync)
         };
 
-        // Powered off: the flip that was pending at `clear()` time. Nothing is shown, so it is not
-        // counted: the off output leaves the presentation gate (the lock arm's exemption).
-        if surface.power.is_off() {
-            surface.pacing.clear();
-            self.present_gate_prune();
+        let Some(surface) = self.backend_data.surface_mut(dev_id, crtc) else {
             return;
-        }
-
+        };
         let submit_result = surface
             .drm_output
             .frame_submitted()
             .map_err(Into::<SwapBuffersError>::into);
-
-        // Mirror Smithay's slots: the pending frame flipped, the queued one (if any) was
-        // submitted. A failed submit leaves the mirror unknown: forget it (deadline backstop).
-        let flipped = match &submit_result {
-            Ok(Some(())) => surface.pacing.flipped(),
-            Ok(None) => None,
-            Err(_) => {
-                surface.pacing.clear();
-                None
-            }
+        let powered_off = surface.power.is_off();
+        let outcome = match &submit_result {
+            Ok(Some(id)) => Submitted::Flipped(*id),
+            Ok(None) => Submitted::Nothing,
+            Err(_) => Submitted::Failed,
         };
-        if let Some(record) = flipped {
-            self.frame_pacing_present(
-                &record,
-                crate::frame_pacing::Presented {
-                    output: &output,
-                    time: clock.into(),
-                    refresh: Refresh::fixed(frame_duration),
-                    seq: seq as u64,
-                    flags,
-                },
-            );
+        // Powered off: the flip that was pending at `clear()` time. Its completion is absorbed
+        // (the mirror is unconfirmed) and nothing is shown, so it is not counted: the off output
+        // leaves the presentation gate (the lock arm's exemption).
+        let presented = self.presentation_completed(
+            dev_id,
+            crtc,
+            outcome,
+            Presented {
+                output: &output,
+                time: clock.into(),
+                refresh: frame_duration.map_or(Refresh::Unknown, Refresh::fixed),
+                seq: seq as u64,
+                flags,
+            },
+        );
+        if powered_off {
+            self.present_gate_prune();
+            return;
         }
         // The resolution can re-enter the commit handler: look the surface up again.
-        let Some(surface) = self
-            .backend_data
-            .backends
-            .get_mut(&dev_id)
-            .and_then(|device| device.surfaces.get_mut(&crtc))
-        else {
+        let Some(surface) = self.backend_data.surface_mut(dev_id, crtc) else {
             return;
         };
 
         let schedule_render = match submit_result {
-            Ok(user_data) => {
-                let had_frame = user_data.is_some();
-                if surface.power.on_flip(had_frame) == FlipAction::Drop {
-                    // A stale pre-blanking flip after the wake: the wake render owns the chain.
-                    return;
-                }
+            Ok(_) => {
                 if surface.first_flip.take() {
                     tracing::info!(
                         elapsed_ms = crate::startup::elapsed_ms(),
@@ -165,18 +155,97 @@ impl CrucibleState<UdevData> {
             }
         };
 
-        // E2 / plan 49: the flip of a frame queued after an arm presents this output for it.
-        self.present_gate_flipped(&output);
+        // B1 / plan 49: a presented frame at or above an arm's floor presents this output for it.
+        self.present_gate_flipped(&output, presented);
 
         if schedule_render {
             // Schedule the next repaint roughly one frame out.
-            let timer = Timer::from_duration(frame_duration);
+            let timer = Timer::from_duration(frame_duration.unwrap_or(FALLBACK_FRAME));
             self.handle
                 .insert_source(timer, move |_, _, data| {
                     data.render(dev_id, Some(crtc));
                     TimeoutAction::Drop
                 })
                 .expect("failed to schedule frame timer");
+        }
+    }
+
+    // --- Presentation state entry points: the only callers of the frame mirror ---
+    // (queued: `queue_presentation`; the `frame_submitted` outcome: `presentation_completed`;
+    // the slot-clearing mark: `presentation_slots_may_be_cleared` and `power_off_surface`;
+    // presented-sync: `present_gate_presented_now`.)
+
+    /// Queues the rendered frame on `(node, crtc)` under a fresh [`FrameId`] and mirrors it with
+    /// `record`. Returns whether this was the surface's first queued frame.
+    fn queue_presentation(
+        &mut self,
+        node: DrmNode,
+        crtc: crtc::Handle,
+        record: FrameRecord,
+    ) -> Result<bool, SwapBuffersError> {
+        let id = self.frame_pacing.next_frame_id();
+        let surface = self
+            .backend_data
+            .surface_mut(node, crtc)
+            .expect("the surface rendered above still exists");
+        surface
+            .drm_output
+            .queue_frame(id)
+            .map_err(Into::<SwapBuffersError>::into)?;
+        // Queued, not presented: the record resolves at this frame's flip (or rides a
+        // replacement that still includes its updates).
+        surface.pacing.queued(id, record);
+        Ok(surface.first_frame.take())
+    }
+
+    /// Settles a completion's `outcome` against the mirror of `(node, crtc)`: presents the frame
+    /// that reached the screen to frame pacing, absorbs a stale completion (resetting the
+    /// buffers, so the next render repaints in full and queues a frame) and resynchronises a
+    /// breach. Returns the presented [`FrameId`] for the gate.
+    fn presentation_completed(
+        &mut self,
+        node: DrmNode,
+        crtc: crtc::Handle,
+        outcome: Submitted,
+        presented: Presented<'_>,
+    ) -> Option<FrameId> {
+        let surface = self.backend_data.surface_mut(node, crtc)?;
+        let completion = surface.pacing.complete(outcome);
+        if completion.absorbed {
+            debug!(?crtc, "absorbed a stale page-flip completion");
+            surface.drm_output.reset_buffers();
+        }
+        if completion.breach {
+            warn!(
+                ?crtc,
+                ?outcome,
+                "frame mirror breach: the page-flip completion contradicts the mirror; resynchronised"
+            );
+            debug_assert!(!completion.breach, "frame mirror breach: {outcome:?}");
+        }
+        let (id, record) = completion.presented?;
+        self.frame_pacing_present(&record, presented);
+        Some(id)
+    }
+
+    /// A slot-clearing operation ran on `node` (`initialize_output`, the device reset): the frame
+    /// mirror of every surface on it (but `except`) becomes unconfirmed if non-empty, and its held
+    /// record is invalidated.
+    ///
+    /// Seam: any future call of `DrmOutputManager::initialize_output`, `use_mode` or
+    /// `try_to_restore_modifiers` (each may commit, and so empty the frame slots of, the device's
+    /// other CRTCs) must call this for the surfaces it can affect.
+    pub(super) fn presentation_slots_may_be_cleared(
+        &mut self,
+        node: DrmNode,
+        except: Option<crtc::Handle>,
+    ) {
+        if let Some(device) = self.backend_data.backends.get_mut(&node) {
+            for (crtc, surface) in &mut device.surfaces {
+                if Some(*crtc) != except {
+                    surface.pacing.slots_may_be_cleared();
+                }
+            }
         }
     }
     /// Renders one CRTC (when `crtc` is `Some`) or all CRTCs on `node`.
@@ -222,6 +291,11 @@ impl CrucibleState<UdevData> {
         // Powered off by idle blanking: render, queue and reschedule nothing (no frame callbacks
         // either, so clients pause). The wake path schedules the next render.
         if surface.power.is_off() {
+            return;
+        }
+        // Unconfirmed frame mirror (a slot-clearing operation ran under an in-flight flip): queue
+        // nothing until that flip's completion settles it; the completion schedules the render.
+        if surface.pacing.is_unconfirmed() {
             return;
         }
         // Reveal hold (plan 38): keep the previous frame, submit nothing, but let clients draw.
@@ -288,46 +362,16 @@ impl CrucibleState<UdevData> {
                 // A failed queue must reach the recovery match below: swallowing it (as this
                 // port once did) leaves the CRTC with no page-flip pending and no timer, so the
                 // output never renders again — the black screen after a VT round-trip.
-                self.backend_data
-                    .backends
-                    .get_mut(&node)
-                    .and_then(|device| device.surfaces.get_mut(&crtc))
-                    .expect("the surface rendered above still exists")
-                    .drm_output
-                    .queue_frame(())
-                    .map_err(Into::<SwapBuffersError>::into)?;
-                // Queued, not presented: the record resolves at this frame's flip (or rides a
-                // replacement that still includes its updates).
-                if let Some(surface) = self
-                    .backend_data
-                    .backends
-                    .get_mut(&node)
-                    .and_then(|device| device.surfaces.get_mut(&crtc))
-                {
-                    surface.pacing.queued(record);
-                }
-                // A frame queued now counts for every pending gate arm once it flips (after the
-                // lock arm, every frame is a locked one).
-                self.present_gate_queued(&output);
-                if let Some(surface) = self
-                    .backend_data
-                    .backends
-                    .get_mut(&node)
-                    .and_then(|device| device.surfaces.get_mut(&crtc))
-                    && surface.first_frame.take()
-                {
+                // Its id is above every pending gate arm's floor (after the lock arm, every
+                // frame is a locked one).
+                if self.queue_presentation(node, crtc, record)? {
                     tracing::info!(
                         elapsed_ms = crate::startup::elapsed_ms(),
                         output = %output.name(),
                         "startup: first frame queued"
                     );
                 }
-            } else if let Some(surface) = self
-                .backend_data
-                .backends
-                .get_mut(&node)
-                .and_then(|device| device.surfaces.get_mut(&crtc))
-            {
+            } else if let Some(surface) = self.backend_data.surface_mut(node, crtc) {
                 // Empty render: held for the refresh timer below only with nothing in flight.
                 surface.pacing.rendered_empty(record);
             }
@@ -376,6 +420,9 @@ impl CrucibleState<UdevData> {
                             error!(%err, "Failed to reset DRM device state");
                         }
                     }
+                    // Defensive: the reset disabled every CRTC (held scanouts are gone) and is
+                    // not shown to keep the frame slots; marking costs at most one frame.
+                    self.presentation_slots_may_be_cleared(node, None);
                     // The reset may have dropped the gamma LUT: re-send the ramp.
                     self.night_light.cache.invalidate_where(|(n, _)| *n == node);
                     self.evaluate_night_light();
@@ -390,8 +437,7 @@ impl CrucibleState<UdevData> {
         };
 
         if reschedule {
-            if let Some(mode) = output.current_mode() {
-                let refresh = Duration::from_millis(1_000_000 / mode.refresh as u64);
+            if let Some(refresh) = output_frame_duration(&output) {
                 let timer = Timer::from_duration(refresh);
                 self.handle
                     .insert_source(timer, move |_, _, data| {
@@ -418,25 +464,15 @@ impl CrucibleState<UdevData> {
         };
         let Some(record) = self
             .backend_data
-            .backends
-            .get_mut(&node)
-            .and_then(|device| device.surfaces.get_mut(&crtc))
+            .surface_mut(node, crtc)
             .and_then(|surface| surface.pacing.take_held())
         else {
             return;
         };
-        let refresh = output.current_mode().map_or(Refresh::Unknown, |mode| {
-            Refresh::fixed(Duration::from_secs_f64(1_000f64 / mode.refresh as f64))
-        });
+        let now = self.clock.now().into();
         self.frame_pacing_present(
             &record,
-            crate::frame_pacing::Presented {
-                output: &output,
-                time: self.clock.now().into(),
-                refresh,
-                seq: 0,
-                flags: wp_presentation_feedback::Kind::empty(),
-            },
+            Presented::unsynced(&output, now, output_frame_duration(&output)),
         );
     }
 }

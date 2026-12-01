@@ -9,19 +9,22 @@
 //!   **now**, re-read at every evaluation: an output that appears or wakes must present too, and
 //!   one that leaves forgets what it presented. It has no deadline.
 //!
-//! An output counts for an arm once the backend reported a frame **queued after that arm**
-//! ([`note_queued`]) and then its completed flip ([`note_presented`]); a flip of a frame queued
-//! before the arm does not count. A synchronous commit that is on screen when it returns reports
-//! with [`note_presented_sync`]. Every report is followed by [`release`] with the current lit set
+//! Every arm records a **floor**: the next [`FrameId`] to be assigned when it armed (one counter
+//! shared by every output, never reset, so the floor holds for every output at once, including one
+//! that appears or is re-created later). An output counts for an arm once it presents a frame
+//! whose id is at or above the floor ([`note_presented`]); a frame queued before the arm does not
+//! count, and an absorbed stale completion presents nothing. A synchronous commit that is on
+//! screen when it returns reports with [`note_presented_sync`] and counts for every arm. Every report is followed by [`release`] with the current lit set
 //! (enabled, powered-on outputs): it prunes and hands back every arm whose outputs all presented
 //! (an empty lit set releases). Each continuation is handed out exactly once.
 //!
-//! [`note_queued`]: PresentGate::note_queued
 //! [`note_presented`]: PresentGate::note_presented
 //! [`note_presented_sync`]: PresentGate::note_presented_sync
 //! [`release`]: PresentGate::release
 
 use std::time::{Duration, Instant};
+
+use crate::frame_pacing::FrameId;
 
 /// How long a hand-off waits for presentation before it proceeds anyway.
 pub const PRESENT_DEADLINE: Duration = Duration::from_millis(250);
@@ -51,9 +54,9 @@ struct Armed<K, C> {
     generation: u64,
     /// The hand-off's outputs (pruned as they leave the lit set); `None` for the live lock arm.
     snapshot: Option<Vec<K>>,
-    /// Outputs that queued a frame since this arm.
-    queued: Vec<K>,
-    /// Outputs that presented a frame queued since this arm.
+    /// The first [`FrameId`] that counts for this arm.
+    floor: FrameId,
+    /// Outputs that presented a frame at or above the floor (or synchronously).
     presented: Vec<K>,
     continuation: C,
 }
@@ -90,12 +93,14 @@ fn add<K: PartialEq + Clone>(set: &mut Vec<K>, key: &K) {
 }
 
 impl<K: PartialEq + Clone, C> PresentGate<K, C> {
-    /// Arms a `kind` arm with `continuation`; `lit` is the enabled, powered-on outputs now. While an
-    /// arm of `kind` is pending this is a no-op that hands the continuation back.
+    /// Arms a `kind` arm with `continuation`; `lit` is the enabled, powered-on outputs now and
+    /// `floor` the next [`FrameId`] to be assigned. While an arm of `kind` is pending this is a
+    /// no-op that hands the continuation back.
     pub fn arm(
         &mut self,
         kind: ArmKind,
         lit: impl IntoIterator<Item = K>,
+        floor: FrameId,
         continuation: C,
     ) -> Arm<C> {
         if self.is_armed(kind) {
@@ -110,7 +115,7 @@ impl<K: PartialEq + Clone, C> PresentGate<K, C> {
             kind,
             generation: self.generation,
             snapshot: (kind == ArmKind::Handoff).then_some(lit),
-            queued: Vec::new(),
+            floor,
             presented: Vec::new(),
             continuation,
         });
@@ -135,17 +140,11 @@ impl<K: PartialEq + Clone, C> PresentGate<K, C> {
         self.arms.is_empty()
     }
 
-    /// `output` queued a frame (rendered now, so after every pending arm).
-    pub fn note_queued(&mut self, output: &K) {
+    /// `output` presented frame `id` (a completed flip): it presents for each arm whose floor
+    /// `id` reaches.
+    pub fn note_presented(&mut self, output: &K, id: FrameId) {
         for a in &mut self.arms {
-            add(&mut a.queued, output);
-        }
-    }
-
-    /// `output`'s page flip completed: it presents for each arm it queued a frame for since.
-    pub fn note_presented(&mut self, output: &K) {
-        for a in &mut self.arms {
-            if a.queued.contains(output) {
+            if id >= a.floor {
                 add(&mut a.presented, output);
             }
         }
@@ -166,9 +165,7 @@ impl<K: PartialEq + Clone, C> PresentGate<K, C> {
         let mut i = 0;
         while i < self.arms.len() {
             let a = &mut self.arms[i];
-            for set in [&mut a.queued, &mut a.presented] {
-                set.retain(|k| lit.contains(k));
-            }
+            a.presented.retain(|k| lit.contains(k));
             if let Some(snapshot) = &mut a.snapshot {
                 snapshot.retain(|k| lit.contains(k));
             }
@@ -218,7 +215,11 @@ impl<B: crate::state::Backend + 'static> crate::state::CrucibleState<B> {
         then: GateContinuation<B>,
     ) -> bool {
         let lit = self.lit_outputs();
-        let generation = match self.present_gate.arm(kind, lit.iter().cloned(), then) {
+        let floor = self.frame_pacing.frame_id_floor();
+        let generation = match self
+            .present_gate
+            .arm(kind, lit.iter().cloned(), floor, then)
+        {
             Arm::AlreadyArmed(_) => return false,
             Arm::Released(then) => {
                 tracing::info!(what, "present gate: no lit output; proceeding");
@@ -263,14 +264,16 @@ impl<B: crate::state::Backend + 'static> crate::state::CrucibleState<B> {
         }
     }
 
-    /// Backend report: `output` queued a frame (udev).
-    pub(crate) fn present_gate_queued(&mut self, output: &smithay::output::Output) {
-        self.present_gate.note_queued(output);
-    }
-
-    /// Backend report: `output`'s page flip completed (udev `frame_finish`).
-    pub(crate) fn present_gate_flipped(&mut self, output: &smithay::output::Output) {
-        self.present_gate.note_presented(output);
+    /// Backend report: `output`'s page flip completed (udev `frame_finish`), presenting frame
+    /// `presented` (`None`: nothing the mirror held, e.g. an absorbed stale completion).
+    pub(crate) fn present_gate_flipped(
+        &mut self,
+        output: &smithay::output::Output,
+        presented: Option<FrameId>,
+    ) {
+        if let Some(id) = presented {
+            self.present_gate.note_presented(output, id);
+        }
         self.present_gate_release();
     }
 
@@ -348,19 +351,25 @@ mod tests {
     use super::*;
 
     const LIT: &[u8] = &[1, 2];
+    /// The floor every test arm records (the frame-id counter's next value at arm time).
+    const FLOOR: FrameId = FrameId(10);
+    /// A frame queued before the arm.
+    const PRE: FrameId = FrameId(5);
+    /// A frame queued after the arm.
+    const POST: FrameId = FrameId(20);
 
     fn armed(outputs: &[u8]) -> (PresentGate<u8, &'static str>, u64) {
         let mut g = PresentGate::default();
-        let Arm::Armed(generation) = g.arm(ArmKind::Handoff, outputs.iter().copied(), "go") else {
+        let Arm::Armed(generation) = g.arm(ArmKind::Handoff, outputs.iter().copied(), FLOOR, "go")
+        else {
             panic!("armed");
         };
         (g, generation)
     }
 
-    /// Queues and flips `output`, then evaluates against `lit`.
+    /// Flips a post-arm frame on `output`, then evaluates against `lit`.
     fn flip(g: &mut PresentGate<u8, &'static str>, output: u8, lit: &[u8]) -> Vec<&'static str> {
-        g.note_queued(&output);
-        g.note_presented(&output);
+        g.note_presented(&output, POST);
         g.release(lit)
     }
 
@@ -377,13 +386,14 @@ mod tests {
     #[test]
     fn a_flip_of_a_pre_arm_frame_does_not_count() {
         let (mut g, _) = armed(&[1]);
-        // The flip completes for a frame queued before arm: no `note_queued` since.
-        g.note_presented(&1);
+        // The flip completes for a frame queued before the arm: below the floor.
+        g.note_presented(&1, PRE);
         assert!(g.release(&[1]).is_empty());
-        g.note_queued(&9); // an unarmed output is ignored
-        g.note_presented(&1);
+        g.note_presented(&9, POST); // an output outside the hand-off's snapshot is ignored
         assert!(g.release(&[1, 9]).is_empty());
-        assert_eq!(flip(&mut g, 1, &[1, 9]), ["go"]);
+        // The first frame at the floor counts.
+        g.note_presented(&1, FLOOR);
+        assert_eq!(g.release(&[1, 9]), ["go"]);
     }
 
     #[test]
@@ -393,7 +403,7 @@ mod tests {
         assert_eq!(g.release(&[]), ["go"], "output 1 powered off");
         let mut g: PresentGate<u8, _> = PresentGate::default();
         assert!(matches!(
-            g.arm(ArmKind::Handoff, [], "go"),
+            g.arm(ArmKind::Handoff, [], FLOOR, "go"),
             Arm::Released("go")
         ));
         assert!(g.is_idle());
@@ -432,7 +442,7 @@ mod tests {
     fn re_arming_a_kind_while_armed_is_a_no_op() {
         let (mut g, generation) = armed(&[1]);
         assert!(matches!(
-            g.arm(ArmKind::Handoff, [2], "again"),
+            g.arm(ArmKind::Handoff, [2], FLOOR, "again"),
             Arm::AlreadyArmed("again")
         ));
         assert!(flip(&mut g, 2, &[1, 2]).is_empty(), "the set is unchanged");
@@ -444,7 +454,7 @@ mod tests {
     fn lock(lit: &[u8]) -> PresentGate<u8, &'static str> {
         let mut g = PresentGate::default();
         assert!(matches!(
-            g.arm(ArmKind::Lock, lit.iter().copied(), "lock"),
+            g.arm(ArmKind::Lock, lit.iter().copied(), FLOOR, "lock"),
             Arm::Armed(_)
         ));
         g
@@ -453,11 +463,12 @@ mod tests {
     #[test]
     fn a_handoff_and_the_lock_are_independent_arms() {
         let (mut g, generation) = armed(LIT);
-        let Arm::Armed(lock_generation) = g.arm(ArmKind::Lock, LIT.iter().copied(), "lock") else {
+        let Arm::Armed(lock_generation) = g.arm(ArmKind::Lock, LIT.iter().copied(), FLOOR, "lock")
+        else {
             panic!("the lock arms beside the hand-off");
         };
         assert!(matches!(
-            g.arm(ArmKind::Lock, [1], "again"),
+            g.arm(ArmKind::Lock, [1], FLOOR, "again"),
             Arm::AlreadyArmed("again")
         ));
         // Both arms see every report; each releases on its own condition.
@@ -475,12 +486,14 @@ mod tests {
 
     #[test]
     fn concurrent_arms_release_on_their_own_frames() {
-        // The hand-off armed first; output 1 queued; then the lock arms: output 1's flip counts
-        // for the hand-off only (its frame was queued before the lock).
+        // The hand-off armed first; output 1 queued frame 10; then the lock arms (floor 11):
+        // output 1's flip counts for the hand-off only (its frame was queued before the lock).
         let (mut g, _) = armed(&[1]);
-        g.note_queued(&1);
-        assert!(matches!(g.arm(ArmKind::Lock, [1], "lock"), Arm::Armed(_)));
-        g.note_presented(&1);
+        assert!(matches!(
+            g.arm(ArmKind::Lock, [1], FrameId(11), "lock"),
+            Arm::Armed(_)
+        ));
+        g.note_presented(&1, FLOOR);
         assert_eq!(g.release(&[1]), ["go"]);
         assert!(g.is_armed(ArmKind::Lock));
         assert_eq!(flip(&mut g, 1, &[1]), ["lock"]);
@@ -489,9 +502,8 @@ mod tests {
     #[test]
     fn the_lock_waits_on_an_output_that_appears_or_wakes() {
         let mut g = lock(&[1]);
-        g.note_queued(&1);
         // Output 2 appears (or wakes) before output 1's flip: it must present too.
-        g.note_presented(&1);
+        g.note_presented(&1, POST);
         assert!(g.release(&[1, 2]).is_empty(), "output 2 has not presented");
         // Output 1 powers off and wakes: it forgets its presentation and must present again.
         assert!(g.release(&[2]).is_empty());
@@ -525,23 +537,23 @@ mod tests {
         // No lit output: released at once.
         let mut g: PresentGate<u8, _> = PresentGate::default();
         assert!(matches!(
-            g.arm(ArmKind::Lock, [], "lock"),
+            g.arm(ArmKind::Lock, [], FLOOR, "lock"),
             Arm::Released("lock")
         ));
     }
 
     #[test]
     fn a_replaced_lock_arm_never_confirms_its_successor() {
+        // Frame 10 is queued after the old arm (floor 10).
         let mut g = lock(&[1]);
-        g.note_queued(&1);
-        // The pending locker died; a new one is accepted: the old arm is dropped unrun.
+        // The pending locker died; a new one is accepted (floor 11): the old arm is dropped unrun.
         assert_eq!(g.disarm(ArmKind::Lock), Some("lock"));
         assert!(matches!(
-            g.arm(ArmKind::Lock, [1], "successor"),
+            g.arm(ArmKind::Lock, [1], FrameId(11), "successor"),
             Arm::Armed(_)
         ));
         // The flip of the frame queued for the old arm does not count for the new one.
-        g.note_presented(&1);
+        g.note_presented(&1, FLOOR);
         assert!(g.release(&[1]).is_empty());
         assert_eq!(flip(&mut g, 1, &[1]), ["successor"]);
     }
@@ -557,5 +569,63 @@ mod tests {
         );
         g.note_presented_sync(&2);
         assert_eq!(g.release(LIT), ["lock"]);
+    }
+
+    // --- B1 / E1: the frame-id floor ---
+
+    #[test]
+    fn a_pre_arm_pending_flip_or_an_absorbed_completion_never_releases_the_lock() {
+        let mut g = lock(&[1]);
+        // The flip pending at arm time completes: below the floor.
+        g.note_presented(&1, PRE);
+        assert!(g.release(&[1]).is_empty());
+        // An absorbed stale completion reports nothing (the glue passes no id): still pending.
+        assert!(g.release(&[1]).is_empty());
+        assert!(g.is_armed(ArmKind::Lock));
+        assert_eq!(flip(&mut g, 1, &[1]), ["lock"]);
+    }
+
+    #[test]
+    fn an_output_arriving_or_recreated_after_the_arm_counts_its_first_frame() {
+        // Output 2 had no surface at arm time (pending adoption or hot-plug): its ids are all
+        // above the floor, so its first presentation counts. No missing-floor case exists.
+        let mut g = lock(&[1]);
+        g.note_presented(&1, POST);
+        assert!(g.release(&[1, 2]).is_empty());
+        g.note_presented(&2, FrameId(21));
+        assert_eq!(g.release(&[1, 2]), ["lock"]);
+        // Output 1 torn down and re-adopted after the arm while output 2 is unpresented: its new
+        // surface draws from the same counter, so it is never starved below the floor.
+        let mut g = lock(LIT);
+        assert!(g.release(&[2]).is_empty(), "output 1 torn down");
+        g.note_presented(&1, FrameId(30));
+        g.note_presented(&2, FrameId(31));
+        assert_eq!(g.release(LIT), ["lock"]);
+    }
+
+    #[test]
+    fn a_woken_output_counts_only_a_frame_rendered_after_the_arm() {
+        // Output 2 was powered off at arm time (not lit); it wakes and its stale pre-arm frame
+        // completes: not counted. Wake is not a new lifetime.
+        let mut g = lock(&[1]);
+        g.note_presented(&1, POST);
+        g.note_presented(&2, PRE);
+        assert!(g.release(&[1, 2]).is_empty());
+        g.note_presented(&2, FrameId(21));
+        assert_eq!(g.release(&[1, 2]), ["lock"]);
+    }
+
+    #[test]
+    fn a_new_output_never_joins_a_handoff_and_sync_counts_for_every_arm() {
+        let (mut g, _) = armed(&[1]);
+        assert!(matches!(
+            g.arm(ArmKind::Lock, [1], FrameId(11), "lock"),
+            Arm::Armed(_)
+        ));
+        // Output 2 appears: the lock waits on it, the hand-off does not.
+        g.note_presented_sync(&1);
+        assert_eq!(g.release(&[1, 2]), ["go"]);
+        g.note_presented_sync(&2);
+        assert_eq!(g.release(&[1, 2]), ["lock"]);
     }
 }

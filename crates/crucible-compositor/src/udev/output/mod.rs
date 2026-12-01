@@ -50,8 +50,7 @@ mod adopt;
 mod records;
 
 pub(in crate::udev) use records::{
-    FlipAction, Mapped, OutputGlobal, PendingAdoption, PowerMark, SurfaceData, UdevOutputId,
-    take_mapped,
+    Mapped, OutputGlobal, PendingAdoption, PowerMark, SurfaceData, UdevOutputId, take_mapped,
 };
 
 /// The Space's outputs as the planner sees them, in Space order.
@@ -204,7 +203,13 @@ fn drop_mapped_output(state: &mut CrucibleState<UdevData>, key: UdevOutputId) {
         return;
     };
     let output = match &record {
-        Mapped::Adopted(surface) => surface.output.clone(),
+        Mapped::Adopted(surface) => {
+            // A flip still in flight completes on this CRTC later: its next surface absorbs it.
+            if surface.pacing.completion_outstanding() {
+                device.outstanding.insert(key.crtc);
+            }
+            surface.output.clone()
+        }
         Mapped::Pending(pending) => {
             info!(output = %pending.output.name(), "output removed before its adoption");
             pending.output.clone()

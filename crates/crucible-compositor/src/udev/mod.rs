@@ -160,6 +160,15 @@ impl UdevData {
         }
     }
 
+    /// The output surface on `(node, crtc)`, if any.
+    pub(in crate::udev) fn surface_mut(
+        &mut self,
+        node: DrmNode,
+        crtc: crtc::Handle,
+    ) -> Option<&mut output::SurfaceData> {
+        self.backends.get_mut(&node)?.surfaces.get_mut(&crtc)
+    }
+
     /// Every `(node, crtc)` that has an output surface.
     pub(super) fn crtcs(&self) -> Vec<(DrmNode, crtc::Handle)> {
         self.backends
@@ -172,11 +181,7 @@ impl UdevData {
     /// session is paused) is logged and leaves the output unmarked, so it keeps rendering. Returns
     /// whether the output is now off.
     pub(super) fn power_off_surface(&mut self, node: DrmNode, crtc: crtc::Handle) -> bool {
-        let Some(surface) = self
-            .backends
-            .get_mut(&node)
-            .and_then(|gpu| gpu.surfaces.get_mut(&crtc))
-        else {
+        let Some(surface) = self.surface_mut(node, crtc) else {
             return false;
         };
         if surface.power.is_off() {
@@ -185,8 +190,9 @@ impl UdevData {
         match surface.drm_output.with_compositor(|c| c.clear()) {
             Ok(()) => {
                 surface.power.powered_off();
-                // `clear` dropped the pending and queued frames; their updates stay registered.
-                surface.pacing.clear();
+                // `clear` dropped the pending and queued frames (a flip may still be in flight:
+                // the mirror stays unconfirmed until its completion); updates stay registered.
+                surface.pacing.cleared();
                 true
             }
             Err(err) => {

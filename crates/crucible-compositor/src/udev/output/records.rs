@@ -104,8 +104,12 @@ pub(in crate::udev) struct SurfaceData {
     /// The Smithay output mapped into the shared [`Space`].
     pub(super) output: Output,
     /// The DRM compositor for this CRTC: owns the GBM swapchain and frame submission.
-    pub drm_output:
-        DrmOutput<GbmAllocator<DrmDeviceFd>, GbmFramebufferExporter<DrmDeviceFd>, (), DrmDeviceFd>,
+    pub drm_output: DrmOutput<
+        GbmAllocator<DrmDeviceFd>,
+        GbmFramebufferExporter<DrmDeviceFd>,
+        crate::frame_pacing::FrameId,
+        DrmDeviceFd,
+    >,
     /// Per-output dmabuf feedback sent after each frame; `None` keeps the default feedback.
     pub dmabuf_feedback: Option<SurfaceDmabufFeedback>,
     /// Idle power state (DPMS off via `DrmCompositor::clear`).
@@ -117,25 +121,13 @@ pub(in crate::udev) struct SurfaceData {
     pub pacing: crate::frame_pacing::FrameSlots,
 }
 
-/// What [`CrucibleState::frame_finish`] does with a page-flip completion, given the power mark.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::udev) enum FlipAction {
-    /// Normal: deliver feedback and schedule the next repaint.
-    Schedule,
-    /// Deliver nothing more and schedule nothing (a stale flip from before a
-    /// power-off arriving after the wake render already runs its own chain).
-    Drop,
-}
-
 /// Per-output idle power bookkeeping, kept Smithay-free so it is unit-testable.
 ///
-/// `off` is set only when `clear()` succeeded. `stale_flip` covers the page-flip that may have
-/// been pending at `clear()` time: its completion can still arrive after a wake, and must not
-/// start a second render chain beside the wake render's.
+/// `off` is set only when `clear()` succeeded. The page-flip that may have been pending at
+/// `clear()` time is the frame mirror's business (it stays unconfirmed until that completion).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(in crate::udev) struct PowerMark {
     off: bool,
-    stale_flip: bool,
 }
 
 impl PowerMark {
@@ -147,26 +139,11 @@ impl PowerMark {
     /// Records a successful `clear()` (DPMS off).
     pub(in crate::udev) fn powered_off(&mut self) {
         self.off = true;
-        self.stale_flip = true;
     }
 
     /// Wakes the output; returns whether it was off (so the caller schedules exactly one render).
     pub(in crate::udev) fn wake(&mut self) -> bool {
         std::mem::take(&mut self.off)
-    }
-
-    /// Decides a page-flip completion of an output that is on. `had_frame` is whether the
-    /// compositor still had a pending frame for it (`frame_submitted` returned `Some`).
-    pub(in crate::udev) fn on_flip(&mut self, had_frame: bool) -> FlipAction {
-        // The handler returns before `frame_submitted` while off, so `on_flip` only sees live flips.
-        debug_assert!(
-            !self.off,
-            "on_flip while off: the handler drops the flip first"
-        );
-        if std::mem::take(&mut self.stale_flip) && !had_frame {
-            return FlipAction::Drop;
-        }
-        FlipAction::Schedule
     }
 }
 
@@ -304,38 +281,14 @@ mod tests {
     fn power_mark_off_drops_flips_and_wakes_once() {
         let mut mark = PowerMark::default();
         assert!(!mark.is_off());
-        assert_eq!(mark.on_flip(true), FlipAction::Schedule);
         mark.powered_off();
-        // A flip pending at clear() time completing while off: the handler drops it on `is_off`
-        // before `frame_submitted`, so `on_flip` is never consulted.
+        // A flip pending at clear() time is absorbed by the unconfirmed frame mirror
+        // (`frame_pacing` tests), not by the power mark.
         assert!(mark.is_off());
         assert!(mark.wake());
         assert!(!mark.is_off());
         // A second wake schedules nothing more (no double render).
         assert!(!mark.wake());
-    }
-
-    #[test]
-    fn power_mark_stale_flip_after_wake_is_dropped_once() {
-        let mut mark = PowerMark::default();
-        mark.powered_off();
-        assert!(mark.wake());
-        // The stale flip arrives after the wake with no frame of its own: dropped.
-        assert_eq!(mark.on_flip(false), FlipAction::Drop);
-        // The wake frame's own flip then schedules normally.
-        assert_eq!(mark.on_flip(true), FlipAction::Schedule);
-        // Later frameless flips keep the pre-blanking behaviour (schedule).
-        assert_eq!(mark.on_flip(false), FlipAction::Schedule);
-    }
-
-    #[test]
-    fn power_mark_real_flip_after_wake_clears_the_stale_guard() {
-        let mut mark = PowerMark::default();
-        mark.powered_off();
-        assert!(mark.wake());
-        // No stale flip ever arrived; the wake frame's flip schedules and clears the guard.
-        assert_eq!(mark.on_flip(true), FlipAction::Schedule);
-        assert_eq!(mark.on_flip(false), FlipAction::Schedule);
     }
 
     fn fmt(code: Fourcc) -> Format {

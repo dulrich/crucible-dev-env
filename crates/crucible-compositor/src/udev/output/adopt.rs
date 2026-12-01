@@ -2,6 +2,7 @@
 
 use super::records::{due_adoptions, get_surface_dmabuf_feedback};
 use super::*;
+use crate::frame_pacing::FrameSlots;
 
 impl CrucibleState<UdevData> {
     /// Sets up a newly connected connector as a mapped [`Output`] and kicks off its first frame.
@@ -239,6 +240,10 @@ impl CrucibleState<UdevData> {
             .backends
             .get_mut(&node)
             .expect("looked up above");
+        // Seam: `initialize_output`'s lower-bandwidth retry (unobservable here) may commit, and so
+        // empty the frame slots of, the device's other CRTCs; after either attempt their frame
+        // mirrors are marked (`presentation_slots_may_be_cleared`). Any future call of
+        // `initialize_output`, `use_mode` or `try_to_restore_modifiers` must mark the same way.
         let mut attempt = |device: &mut super::super::device::BackendData| {
             device.drm_output_manager.lock().initialize_output(
                 crtc,
@@ -271,11 +276,12 @@ impl CrucibleState<UdevData> {
                 attempt(device)
             }
         };
+        drop(renderer);
+        self.presentation_slots_may_be_cleared(node, Some(crtc));
         let drm_output = match result {
             Ok(drm_output) => drm_output,
             Err(err) => {
                 warn!("Failed to initialize drm output: {}", err);
-                drop(renderer);
                 self.unregister_output(&output);
                 self.space.unmap_output(&output);
                 self.space.refresh();
@@ -283,7 +289,6 @@ impl CrucibleState<UdevData> {
                 return;
             }
         };
-        drop(renderer);
 
         let device = self
             .backend_data
@@ -308,7 +313,12 @@ impl CrucibleState<UdevData> {
             power: PowerMark::default(),
             first_frame: Default::default(),
             first_flip: Default::default(),
-            pacing: Default::default(),
+            // A previous surface dropped mid-flip leaves its completion to this one: absorb it.
+            pacing: if device.outstanding.remove(&crtc) {
+                FrameSlots::awaiting_stale()
+            } else {
+                FrameSlots::default()
+            },
         };
         device.surfaces.insert(crtc, surface);
         // A new CRTC has no night-light record: make sure it is tinted if the schedule says so.
