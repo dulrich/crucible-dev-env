@@ -11,8 +11,11 @@
 //!   data, unit-tested. `test` and `apply` share [`decide`], which validates fully before anything
 //!   is mutated. Only an effective change of position and/or scale on enabled heads is accepted;
 //!   any effective mode, custom-mode, transform, adaptive-sync or enable/disable change fails.
+//!   Placement is validated by the one planner ([`crate::output_layout`]) apply runs, over the
+//!   same effective projection.
 //! - **Protocol glue** (the `GlobalDispatch`/`Dispatch` impls): per-client head and mode objects,
-//!   the change notification [`CrucibleState::output_layout_changed`], and apply.
+//!   the per-iteration publication [`CrucibleState::publish_output_heads`] (each manager's
+//!   [`SentState`] diffed against the current state), and apply.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,9 +38,10 @@ use smithay::utils::{Physical, Size, Transform};
 use tracing::{info, warn};
 
 use crucible_config::{
-    OUTPUT_POSITION_MAX, OUTPUT_POSITION_MIN, OUTPUT_SCALE_MAX, OUTPUT_SCALE_MIN,
-    OUTPUT_SCALE_STEPS,
+    OUTPUT_POSITION_MAX, OUTPUT_POSITION_MIN, OUTPUT_SCALE_STEPS, scale_120_from_f64,
 };
+
+use crate::output_layout::{DesiredPositions, MappedOutput, Placement, plan_reflow};
 
 use crate::state::{Backend, CrucibleState};
 
@@ -46,20 +50,56 @@ pub const MANAGER_VERSION: u32 = 4;
 
 // ---- effective settings ----------------------------------------------------------------------
 
-/// The live per-connector overrides set by a successful `apply`, by connector name.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct OutputOverrides {
-    /// Live origins in logical pixels.
-    pub position: BTreeMap<String, (i32, i32)>,
-    /// Live scales in 1/120 steps.
-    pub scale_120: BTreeMap<String, u32>,
+/// One connector's live override, set by a successful `apply`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OutputOverride {
+    /// Live origin in logical pixels.
+    pub position: Option<(i32, i32)>,
+    /// Live scale in 1/120 steps.
+    pub scale_120: Option<u32>,
 }
+
+/// The live per-connector overrides, by connector name.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct OutputOverrides(pub BTreeMap<String, OutputOverride>);
 
 impl OutputOverrides {
     /// Whether no override is set.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.position.is_empty() && self.scale_120.is_empty()
+        self.0.is_empty()
+    }
+
+    /// The override that applies to the head named `name`: none unless it is the `primary` of
+    /// its connector name in the planned membership ([`crate::output_layout::is_primary`]) — the
+    /// second output with a duplicate name gets no override (plan 53), for both fields.
+    #[must_use]
+    pub fn effective(&self, name: &str, primary: bool) -> OutputOverride {
+        if primary {
+            self.0.get(name).copied().unwrap_or_default()
+        } else {
+            OutputOverride::default()
+        }
+    }
+
+    /// Records an accepted change for `name` (a `None` field keeps the earlier override).
+    fn install(&mut self, change: &HeadChange) {
+        let entry = self.0.entry(change.name.clone()).or_default();
+        if let Some(p) = change.position {
+            entry.position = Some(p);
+        }
+        if let Some(s) = change.scale_120 {
+            entry.scale_120 = Some(s);
+        }
+    }
+
+    /// The live origins by name, overlaid on `desired`.
+    fn overlay_positions(&self, desired: &mut DesiredPositions) {
+        for (name, o) in &self.0 {
+            if let Some(p) = o.position {
+                desired.insert(name.clone(), p);
+            }
+        }
     }
 }
 
@@ -82,7 +122,8 @@ pub fn set_output_modes(output: &Output, modes: Vec<ModeInfo>) {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = modes;
 }
 
-/// A scale from 1/120 steps, `Integer(1)` at exactly 1 (the default output state).
+/// A scale from 1/120 steps, `Integer(1)` at exactly 1 (the default output state). The one
+/// conversion from the 1/120 representation (config, overrides) to a Smithay scale.
 #[must_use]
 pub fn scale_from_120(scale_120: u32) -> Scale {
     if scale_120 == OUTPUT_SCALE_STEPS {
@@ -90,23 +131,6 @@ pub fn scale_from_120(scale_120: u32) -> Scale {
     } else {
         Scale::Fractional(f64::from(scale_120) / f64::from(OUTPUT_SCALE_STEPS))
     }
-}
-
-/// `scale` in 1/120 steps when it is finite, positive and representable, else `None`.
-#[must_use]
-pub fn quantize_scale(scale: f64) -> Option<u32> {
-    let steps = (scale * f64::from(OUTPUT_SCALE_STEPS)).round();
-    if !steps.is_finite() || steps < 1.0 || steps > f64::from(u32::MAX) {
-        return None;
-    }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    Some(steps as u32)
-}
-
-/// Whether `scale_120` lies in the config's accepted scale range.
-fn scale_in_range(scale_120: u32) -> bool {
-    let s = f64::from(scale_120) / f64::from(OUTPUT_SCALE_STEPS);
-    (OUTPUT_SCALE_MIN..=OUTPUT_SCALE_MAX).contains(&s)
 }
 
 /// Whether `(x, y)` lies in the config's accepted position range.
@@ -127,54 +151,99 @@ pub fn logical_size(mode: (i32, i32), transform: Transform, scale: f64) -> (i32,
     (size.w, size.h)
 }
 
+/// The logical size of `output` at `scale` (`(0, 0)` without a mode).
+fn output_logical_size(output: &Output, scale: f64) -> (i32, i32) {
+    output.current_mode().map_or((0, 0), |mode| {
+        logical_size(
+            (mode.size.w, mode.size.h),
+            output.current_transform(),
+            scale,
+        )
+    })
+}
+
 impl<B: Backend + 'static> CrucibleState<B> {
-    /// Whether another mapped output earlier in the Space shares `output`'s connector name (the
-    /// multi-GPU duplicate-name limitation): such an output gets no live override.
-    fn is_duplicate_name(&self, output: &Output) -> bool {
-        let name = output.name();
-        self.space
-            .outputs()
-            .find(|o| o.name() == name)
-            .is_some_and(|first| first != output)
-    }
-
-    /// The effective origin of the connector `name`: its live override, else its configured
-    /// `position`, else `None` (the strip).
-    #[must_use]
-    pub fn effective_output_position(&self, name: &str) -> Option<(i32, i32)> {
-        self.output_management
-            .overrides
-            .position
-            .get(name)
-            .copied()
-            .or_else(|| self.config.output_position(name))
-    }
-
-    /// The effective scale of `output`: its live override, else its configured scale, else 1. A
-    /// duplicate-named output reads the config only.
+    /// The effective scale of `output`: its live override when it is the primary of its
+    /// connector name in the membership it is planned in (the mapped outputs plus `output`
+    /// itself, so a pre-map output being adopted counts), else its configured scale, else 1.
     #[must_use]
     pub fn effective_output_scale(&self, output: &Output) -> Scale {
         let name = output.name();
-        match self.output_management.overrides.scale_120.get(&name) {
-            Some(&s) if !self.is_duplicate_name(output) => scale_from_120(s),
-            _ => crate::config::configured_scale(&self.config, &name),
+        // Rank the mapped outputs first, so a pre-map output gets a later (higher) head id.
+        let members: Vec<(String, u64)> = self
+            .space
+            .outputs()
+            .map(|o| (o.name(), output_head_id(o)))
+            .collect();
+        let rank = output_head_id(output);
+        let primary = crate::output_layout::is_primary(
+            &name,
+            rank,
+            members.iter().map(|(n, r)| (n.as_str(), *r)),
+        );
+        match self
+            .output_management
+            .overrides
+            .effective(&name, primary)
+            .scale_120
+        {
+            Some(s) => scale_from_120(s),
+            None => crate::config::configured_scale(&self.config, &name),
         }
     }
 
     /// The desired origin of each connector by name (live overrides over config positions): the
-    /// planner's only position feed.
+    /// planner's only position feed. The planner applies the duplicate-name rule per member.
     #[must_use]
-    pub fn desired_output_positions(&self) -> BTreeMap<String, (i32, i32)> {
-        let mut desired: BTreeMap<String, (i32, i32)> = self
+    pub fn desired_output_positions(&self) -> DesiredPositions {
+        let mut desired: DesiredPositions = self
             .config
             .outputs
             .iter()
             .filter_map(|(name, output)| Some((name.clone(), output.position?)))
             .collect();
-        for (name, position) in &self.output_management.overrides.position {
-            desired.insert(name.clone(), *position);
-        }
+        self.output_management
+            .overrides
+            .overlay_positions(&mut desired);
         desired
+    }
+
+    /// Plans `outputs` (in the order given) with the one placement engine over the effective
+    /// projection, each sized at `scale_of(output)`. An output the plan leaves unplaced keeps its
+    /// current origin. Shared by the geometry reconcile and the `winit` backend.
+    pub(crate) fn plan_output_layout(
+        &self,
+        outputs: &[Output],
+        scale_of: impl Fn(&Output) -> f64,
+    ) -> Vec<(Output, (i32, i32))> {
+        let members: Vec<MappedOutput<u64>> = outputs
+            .iter()
+            .map(|o| {
+                let (width, height) = output_logical_size(o, scale_of(o));
+                let at = o.current_location();
+                MappedOutput {
+                    key: output_head_id(o),
+                    rank: output_head_id(o),
+                    name: o.name(),
+                    width,
+                    height,
+                    position: (at.x, at.y),
+                }
+            })
+            .collect();
+        let plan = crate::output_layout::plan_reflow(&members, &self.desired_output_positions());
+        outputs
+            .iter()
+            .zip(&members)
+            .map(|(o, m)| {
+                let at = plan
+                    .positions
+                    .iter()
+                    .find(|p| p.key == m.key)
+                    .map_or(m.position, |p| p.position);
+                (o.clone(), at)
+            })
+            .collect()
     }
 }
 
@@ -228,14 +297,6 @@ impl HeadState {
         self.current_mode
             .and_then(|i| self.modes.get(i))
             .map_or((0, 0), |m| (m.width, m.height))
-    }
-
-    /// Whether the geometry (mode, position, transform, scale) differs from `other`.
-    fn geometry_differs(&self, other: &Self) -> bool {
-        self.mode_size() != other.mode_size()
-            || self.position != other.position
-            || self.transform != other.transform
-            || self.scale != other.scale
     }
 }
 
@@ -436,36 +497,75 @@ pub enum Outcome {
     Succeeded(Vec<HeadChange>),
 }
 
+/// The planner's view of `current` with each head sized at `scale_of(head)`, keyed (and ranked)
+/// by head id.
+fn plan_members(
+    current: &[HeadState],
+    scale_of: impl Fn(&HeadState) -> f64,
+) -> Vec<MappedOutput<u64>> {
+    current
+        .iter()
+        .map(|h| {
+            let (width, height) = logical_size(h.mode_size(), h.transform, scale_of(h));
+            MappedOutput {
+                key: h.id,
+                rank: h.id,
+                name: h.name.clone(),
+                width,
+                height,
+                position: h.position,
+            }
+        })
+        .collect()
+}
+
 /// Decides a configuration created at `serial` against the `current` heads (advertised at
-/// `current_serial`). Shared by `test` and `apply`; it mutates nothing.
+/// `current_serial`) and the effective projection `desired` (config positions under the live
+/// overrides). Shared by `test` and `apply`; it mutates nothing.
 #[must_use]
 pub fn decide(
     current_serial: u32,
     current: &[HeadState],
+    desired: &DesiredPositions,
     serial: u32,
     requests: &[Requested],
 ) -> Outcome {
+    decide_layout(current_serial, current, desired, serial, requests).0
+}
+
+/// [`decide`] plus, for a `Succeeded` with changes, the layout it describes: the planner's
+/// candidate placement, which apply reproduces by installing the changes as overrides and running
+/// the same planner over the same projection.
+#[must_use]
+pub(crate) fn decide_layout(
+    current_serial: u32,
+    current: &[HeadState],
+    desired: &DesiredPositions,
+    serial: u32,
+    requests: &[Requested],
+) -> (Outcome, Vec<Placement<u64>>) {
+    let fail = |o| (o, Vec::new());
     if serial != current_serial
         || requests
             .iter()
             .any(|r| !current.iter().any(|h| h.id == r.head()))
     {
-        return Outcome::Cancelled;
+        return fail(Outcome::Cancelled);
     }
+    // Validate the unsupported properties and drop every setter that repeats the current value.
     let mut changes = Vec::new();
-    let mut rects = Vec::with_capacity(current.len());
     for h in current {
         let Some(req) = requests.iter().find(|r| r.head() == h.id) else {
-            return Outcome::UnconfiguredHead;
+            return fail(Outcome::UnconfiguredHead);
         };
         let Requested::Enable(r) = req else {
-            return Outcome::Failed("disabling an output is not supported");
+            return fail(Outcome::Failed("disabling an output is not supported"));
         };
         let mode = h.current_mode.and_then(|i| h.modes.get(i));
         match r.mode {
             Some(ModeRequest::Listed(i)) if Some(i) != h.current_mode => {
                 if h.modes.get(i) != mode {
-                    return Outcome::Failed("changing the mode is not supported");
+                    return fail(Outcome::Failed("changing the mode is not supported"));
                 }
             }
             Some(ModeRequest::Custom {
@@ -477,66 +577,103 @@ pub fn decide(
                     m.width == width && m.height == height && (refresh == 0 || refresh == m.refresh)
                 });
                 if !same {
-                    return Outcome::Failed("changing the mode is not supported");
+                    return fail(Outcome::Failed("changing the mode is not supported"));
                 }
             }
             _ => {}
         }
         if r.transform.is_some_and(|t| t != h.transform) {
-            return Outcome::Failed("changing the transform is not supported");
+            return fail(Outcome::Failed("changing the transform is not supported"));
         }
         if r.adaptive_sync == Some(true) {
-            return Outcome::Failed("adaptive sync is not supported");
+            return fail(Outcome::Failed("adaptive sync is not supported"));
         }
-        let position = r.position.unwrap_or(h.position);
-        let position_change = position != h.position;
-        if position_change && !position_in_range(position) {
-            return Outcome::Failed("position out of range");
+        let position = r.position.filter(|&p| p != h.position);
+        if position.is_some_and(|p| !position_in_range(p)) {
+            return fail(Outcome::Failed("position out of range"));
         }
-        let current_120 = quantize_scale(h.scale);
+        let current_120 = scale_120_from_f64(h.scale);
         let scale_120 = match r.scale {
-            Some(s) => match quantize_scale(s) {
-                Some(q) if Some(q) == current_120 => current_120,
-                Some(q) if scale_in_range(q) => Some(q),
-                _ => return Outcome::Failed("scale out of range"),
+            Some(s) => match scale_120_from_f64(s) {
+                Some(q) if Some(q) == current_120 => None,
+                Some(q) => Some(q),
+                None => return fail(Outcome::Failed("scale out of range")),
             },
-            None => current_120,
+            None => None,
         };
-        let scale_change = scale_120 != current_120;
-        let scale = scale_120.map_or(h.scale, |q| f64::from(q) / f64::from(OUTPUT_SCALE_STEPS));
-        if position_change || scale_change {
-            if current.iter().filter(|o| o.name == h.name).count() > 1 {
-                return Outcome::Failed("duplicate output name");
-            }
+        if position.is_some() || scale_120.is_some() {
             changes.push(HeadChange {
                 name: h.name.clone(),
-                position: position_change.then_some(position),
-                scale_120: if scale_change { scale_120 } else { None },
+                position,
+                scale_120,
             });
         }
-        let (w, hgt) = logical_size(h.mode_size(), h.transform, scale);
-        let (Some(right), Some(bottom)) = (position.0.checked_add(w), position.1.checked_add(hgt))
-        else {
-            return Outcome::Failed("position out of range");
-        };
-        rects.push((position.0, position.1, right, bottom));
     }
+    // No effective change left: unchanged, before any planner check (a standing fallback never
+    // fails it).
     if changes.is_empty() {
-        return Outcome::Succeeded(changes);
+        return (Outcome::Succeeded(changes), Vec::new());
     }
-    for (i, a) in rects.iter().enumerate() {
-        for b in &rects[i + 1..] {
-            let empty = |r: &(i32, i32, i32, i32)| r.0 >= r.2 || r.1 >= r.3;
-            if !empty(a) && !empty(b) && a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3 {
-                return Outcome::Failed("outputs would overlap");
-            }
+    let duplicated = |name: &str| current.iter().filter(|o| o.name == name).count() > 1;
+    let moves = changes.iter().any(|c| c.position.is_some());
+    if changes.iter().any(|c| duplicated(&c.name))
+        || (moves && current.iter().any(|h| duplicated(&h.name)))
+    {
+        return fail(Outcome::Failed("duplicate output name"));
+    }
+    // The candidate: the effective projection with the changed positions overlaid, each head
+    // sized at its candidate scale, through the one planner.
+    let mut candidate_desired = desired.clone();
+    for c in &changes {
+        if let Some(p) = c.position {
+            candidate_desired.insert(c.name.clone(), p);
         }
     }
-    // A live move pins every head at its validated candidate origin, so the applied layout is
-    // exactly the candidate (the planner would otherwise re-strip unpositioned heads).
-    if changes.iter().any(|c| c.position.is_some()) {
-        for (h, r) in current.iter().zip(&rects) {
-            let position = Some((r.0, r.1));
+    let change_of = |h: &HeadState| changes.iter().find(|c| c.name == h.name);
+    let candidate = plan_reflow(
+        &plan_members(current, |h| {
+            change_of(h)
+                .and_then(|c| c.scale_120)
+                .map_or(h.scale, |q| f64::from(q) / f64::from(OUTPUT_SCALE_STEPS))
+        }),
+        &candidate_desired,
+    );
+    let baseline = plan_reflow(&plan_members(current, |h| h.scale), desired);
+    if candidate
+        .fallbacks
+        .iter()
+        .any(|n| !baseline.fallbacks.contains(n))
+        || candidate
+            .skipped
+            .iter()
+            .any(|k| !baseline.skipped.contains(k))
+    {
+        return fail(Outcome::Failed("outputs would overlap"));
+    }
+    let placed = |h: &HeadState| {
+        candidate
+            .positions
+            .iter()
+            .find(|p| p.key == h.id)
+            .map_or(h.position, |p| p.position)
+    };
+    for h in current {
+        if change_of(h)
+            .and_then(|c| c.position)
+            .is_some_and(|p| p != placed(h))
+        {
+            return fail(Outcome::Failed("outputs would overlap"));
+        }
+        let at = placed(h);
+        if at != h.position && !position_in_range(at) {
+            return fail(Outcome::Failed("position out of range"));
+        }
+    }
+    // A live move pins every head at its candidate origin ("a live move pins every output's
+    // position"); apply then reproduces exactly the candidate.
+    if moves {
+        for h in current {
+            let position = Some(placed(h));
             match changes.iter_mut().find(|c| c.name == h.name) {
                 Some(c) => c.position = position,
                 None => changes.push(HeadChange {
@@ -547,10 +684,17 @@ pub fn decide(
             }
         }
     }
-    Outcome::Succeeded(changes)
+    let layout = current
+        .iter()
+        .map(|h| Placement {
+            key: h.id,
+            position: placed(h),
+        })
+        .collect();
+    (Outcome::Succeeded(changes), layout)
 }
 
-/// The last advertised head snapshot and its `done` serial.
+/// The current head state and its serial (bumped on every change).
 #[derive(Debug, Default)]
 pub struct SnapshotTracker {
     /// The serial of the last `done`.
@@ -560,13 +704,82 @@ pub struct SnapshotTracker {
 }
 
 impl SnapshotTracker {
-    /// Records `heads`; on a change bumps the serial and returns the previous snapshot.
+    /// Records `heads`; on a change bumps the serial and returns the previous state.
     pub fn update(&mut self, heads: Vec<HeadState>) -> Option<Vec<HeadState>> {
         if heads == self.heads {
             return None;
         }
         self.serial = self.serial.wrapping_add(1);
         Some(std::mem::replace(&mut self.heads, heads))
+    }
+}
+
+/// What one bound manager has been sent: the heads as last advertised to it and its last `done`
+/// serial. Kept apart from the current state ([`SnapshotTracker`]), which decisions and binds read.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct SentState {
+    /// The serial of the manager's last `done`.
+    pub serial: u32,
+    /// The heads as last sent to the manager.
+    pub heads: Vec<HeadState>,
+}
+
+/// One manager's pending publication: the net delta from what it was sent to the current state.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct HeadUpdate {
+    /// Ids of heads it was sent that are gone.
+    pub finished: Vec<u64>,
+    /// Heads it was never sent.
+    pub added: Vec<HeadState>,
+    /// `(sent, current)` for heads whose state differs.
+    pub changed: Vec<(HeadState, HeadState)>,
+    /// The `done` serial to send.
+    pub serial: u32,
+}
+
+impl SentState {
+    /// The update that brings this manager to `current`, `None` when it is up to date. A manager
+    /// behind the current serial gets an update (and so a new `done`) even when its head delta
+    /// nets to empty, so its configurations never carry a stale serial.
+    #[must_use]
+    pub fn pending(&self, current: &SnapshotTracker) -> Option<HeadUpdate> {
+        if self.serial == current.serial && self.heads == current.heads {
+            return None;
+        }
+        let sent = |id: u64| self.heads.iter().find(|h| h.id == id);
+        Some(HeadUpdate {
+            finished: self
+                .heads
+                .iter()
+                .filter(|h| !current.heads.iter().any(|c| c.id == h.id))
+                .map(|h| h.id)
+                .collect(),
+            added: current
+                .heads
+                .iter()
+                .filter(|h| sent(h.id).is_none())
+                .cloned()
+                .collect(),
+            changed: current
+                .heads
+                .iter()
+                .filter_map(|h| {
+                    sent(h.id)
+                        .filter(|o| *o != h)
+                        .map(|o| (o.clone(), h.clone()))
+                })
+                .collect(),
+            serial: current.serial,
+        })
+    }
+
+    /// The state after sending `current`.
+    #[must_use]
+    pub fn of(current: &SnapshotTracker) -> Self {
+        Self {
+            serial: current.serial,
+            heads: current.heads.clone(),
+        }
     }
 }
 
@@ -591,8 +804,8 @@ fn transform_from_wl(t: WEnum<WlTransform>) -> Option<Transform> {
 #[derive(Debug)]
 struct HeadId(u64);
 
-/// The stable id of `output` (assigned on first use).
-fn output_head_id(output: &Output) -> u64 {
+/// The stable id of `output` (assigned on first use; also the planner's duplicate-name rank).
+pub(crate) fn output_head_id(output: &Output) -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     output
         .user_data()
@@ -665,6 +878,8 @@ struct ClientHead {
 struct ManagerEntry {
     manager: ZwlrOutputManagerV1,
     heads: Vec<ClientHead>,
+    /// What this manager has been sent (the publication diffs against it).
+    sent: SentState,
 }
 
 /// The server state on [`CrucibleState`].
@@ -672,10 +887,22 @@ struct ManagerEntry {
 pub struct OutputManagement {
     /// The live overrides.
     pub overrides: OutputOverrides,
-    /// The advertised snapshot and serial.
+    /// The current head state and serial (what decisions and binds read).
     tracker: SnapshotTracker,
     /// Bound, not stopped, managers.
     managers: Vec<ManagerEntry>,
+}
+
+impl OutputManagement {
+    /// The reload rule (plan 53): a config reload that changed any `output` block clears the live
+    /// overrides; an unrelated reload keeps them. Returns whether overrides were cleared.
+    pub fn reload_output_blocks(&mut self, outputs_changed: bool) -> bool {
+        if !outputs_changed || self.overrides.is_empty() {
+            return false;
+        }
+        self.overrides = OutputOverrides::default();
+        true
+    }
 }
 
 /// Head user data: the output's id.
@@ -853,71 +1080,61 @@ fn finish_head(ch: ClientHead) {
 }
 
 impl<B: Backend + 'static> CrucibleState<B> {
-    /// The change notification: recomputes every head from the mapped outputs and, if anything
-    /// changed, sends the deltas and a new `done` serial to every manager. A geometry change of an
-    /// existing output cancels an active snip. Call after every path that changes outputs.
-    pub fn output_layout_changed(&mut self) {
+    /// Refreshes the current head state (and its serial) from the mapped outputs. Synchronous;
+    /// sends nothing. Called where a decision or a bind needs it current, and by the publication.
+    fn refresh_output_heads(&mut self) {
         let heads: Vec<HeadState> = self.space.outputs().map(head_state).collect();
-        let Some(old) = self.output_management.tracker.update(heads) else {
-            return;
-        };
-        let new = &self.output_management.tracker.heads;
-        let moved = new
-            .iter()
-            .any(|n| old.iter().any(|o| o.id == n.id && o.geometry_differs(n)));
-        let serial = self.output_management.tracker.serial;
+        let _ = self.output_management.tracker.update(heads);
+    }
+
+    /// The per-iteration publication, called once from each backend's dispatch tail beside
+    /// `flush_clients`: refreshes the current heads and sends every bound manager the net delta
+    /// from what it was last sent, then `done` with the current serial. Changes inside one
+    /// iteration coalesce into one update. Snip cancellation is not here: see
+    /// [`CrucibleState::begin_geometry_change`].
+    pub fn publish_output_heads(&mut self) {
+        self.refresh_output_heads();
         let dh = self.display_handle.clone();
-        self.output_management
-            .managers
-            .retain(|e| e.manager.is_alive());
-        for entry in &mut self.output_management.managers {
-            let mut kept = Vec::with_capacity(entry.heads.len());
-            for ch in entry.heads.drain(..) {
-                if new.iter().any(|h| h.id == ch.id) {
-                    kept.push(ch);
-                } else {
-                    finish_head(ch);
+        let om = &mut self.output_management;
+        om.managers.retain(|e| e.manager.is_alive());
+        for entry in &mut om.managers {
+            let Some(update) = entry.sent.pending(&om.tracker) else {
+                continue;
+            };
+            let (finished, kept): (Vec<_>, Vec<_>) = entry
+                .heads
+                .drain(..)
+                .partition(|ch| update.finished.contains(&ch.id));
+            entry.heads = kept;
+            for ch in finished {
+                finish_head(ch);
+            }
+            for (old, new) in &update.changed {
+                if let Some(ch) = entry.heads.iter_mut().find(|c| c.id == new.id) {
+                    send_head_delta::<B>(&dh, ch, old, new);
                 }
             }
-            entry.heads = kept;
-            for h in new {
-                if let Some(ch) = entry.heads.iter_mut().find(|c| c.id == h.id) {
-                    if let Some(o) = old.iter().find(|o| o.id == h.id) {
-                        send_head_delta::<B>(&dh, ch, o, h);
-                    }
-                } else if let Some(ch) = send_new_head::<B>(&dh, &entry.manager, h) {
+            for h in &update.added {
+                if let Some(ch) = send_new_head::<B>(&dh, &entry.manager, h) {
                     entry.heads.push(ch);
                 }
             }
-            entry.manager.done(serial);
-        }
-        if moved {
-            self.cancel_snip_for_geometry();
+            entry.manager.done(update.serial);
+            entry.sent = SentState::of(&om.tracker);
         }
     }
 
-    /// Writes an accepted configuration's overrides and reflows through the scale path.
+    /// Installs an accepted configuration's overrides and reconciles the geometry: the same
+    /// planner over the same projection `decide` validated against.
     fn apply_output_changes(&mut self, changes: Vec<HeadChange>) {
         if changes.is_empty() {
             return;
         }
-        for change in changes {
+        for change in &changes {
             info!(output = %change.name, position = ?change.position, scale_120 = ?change.scale_120, "output management: applied");
-            if let Some(p) = change.position {
-                self.output_management
-                    .overrides
-                    .position
-                    .insert(change.name.clone(), p);
-            }
-            if let Some(s) = change.scale_120 {
-                self.output_management
-                    .overrides
-                    .scale_120
-                    .insert(change.name, s);
-            }
+            self.output_management.overrides.install(change);
         }
-        self.cancel_snip_for_geometry();
-        self.apply_output_scales(true);
+        self.reconcile_output_geometry();
     }
 
     /// `test`/`apply` of `config`.
@@ -942,10 +1159,11 @@ impl<B: Backend + 'static> CrucibleState<B> {
                 .collect();
             (pending.serial, requests)
         };
-        // Bring the advertisement up to date first, so a missed change reads as stale.
-        self.output_layout_changed();
+        // Bring the current state up to date first, so a missed change reads as stale.
+        self.refresh_output_heads();
+        let desired = self.desired_output_positions();
         let tracker = &self.output_management.tracker;
-        match decide(tracker.serial, &tracker.heads, serial, &requests) {
+        match decide(tracker.serial, &tracker.heads, &desired, serial, &requests) {
             Outcome::Cancelled => config.cancelled(),
             Outcome::UnconfiguredHead => {
                 config.post_error(cfg::Error::UnconfiguredHead, "a head was not configured");
@@ -974,18 +1192,23 @@ impl<B: Backend + 'static> GlobalDispatch<ZwlrOutputManagerV1, ()> for CrucibleS
         data_init: &mut DataInit<'_, Self>,
     ) {
         let manager = data_init.init(resource, ());
-        state.output_layout_changed();
+        // A fresh bind gets the current heads and serial now, and records what it was sent so
+        // the dispatch tail sends it only later changes.
+        state.refresh_output_heads();
+        let tracker = &state.output_management.tracker;
         let mut heads = Vec::new();
-        for h in &state.output_management.tracker.heads {
+        for h in &tracker.heads {
             if let Some(ch) = send_new_head::<B>(dh, &manager, h) {
                 heads.push(ch);
             }
         }
-        manager.done(state.output_management.tracker.serial);
-        state
-            .output_management
-            .managers
-            .push(ManagerEntry { manager, heads });
+        manager.done(tracker.serial);
+        let sent = SentState::of(tracker);
+        state.output_management.managers.push(ManagerEntry {
+            manager,
+            heads,
+            sent,
+        });
     }
 }
 
@@ -1189,51 +1412,290 @@ mod tests {
         vec![Requested::Enable(a), Requested::Enable(b)]
     }
 
+    fn none() -> DesiredPositions {
+        DesiredPositions::new()
+    }
+
+    fn want(entries: &[(&str, (i32, i32))]) -> DesiredPositions {
+        entries
+            .iter()
+            .map(|(n, p)| ((*n).to_string(), *p))
+            .collect()
+    }
+
+    fn change(name: &str, position: Option<(i32, i32)>, scale_120: Option<u32>) -> HeadChange {
+        HeadChange {
+            name: name.into(),
+            position,
+            scale_120,
+        }
+    }
+
+    /// What apply does with `changes`, as plain data: install them as overrides over `desired`,
+    /// rescale the heads, and run the same planner (topology reflow) over the same projection.
+    fn applied(
+        heads: &[HeadState],
+        desired: &DesiredPositions,
+        changes: &[HeadChange],
+    ) -> Vec<Placement<u64>> {
+        let mut overrides = OutputOverrides::default();
+        for c in changes {
+            overrides.install(c);
+        }
+        let mut desired = desired.clone();
+        overrides.overlay_positions(&mut desired);
+        let plan = plan_reflow(
+            &plan_members(heads, |h| {
+                overrides
+                    .effective(&h.name, true)
+                    .scale_120
+                    .map_or(h.scale, |q| f64::from(q) / f64::from(OUTPUT_SCALE_STEPS))
+            }),
+            &desired,
+        );
+        heads
+            .iter()
+            .map(|h| Placement {
+                key: h.id,
+                position: plan
+                    .positions
+                    .iter()
+                    .find(|p| p.key == h.id)
+                    .map_or(h.position, |p| p.position),
+            })
+            .collect()
+    }
+
+    /// Decides `requests`, asserts it succeeded with changes and that apply lands exactly on the
+    /// layout `succeeded` describes (decide/apply agreement), and returns the changes.
+    fn succeeds(
+        heads: &[HeadState],
+        desired: &DesiredPositions,
+        requests: &[Requested],
+    ) -> Vec<HeadChange> {
+        let (out, layout) = decide_layout(1, heads, desired, 1, requests);
+        let Outcome::Succeeded(changes) = out else {
+            panic!("expected success, got {out:?}");
+        };
+        assert!(!changes.is_empty(), "expected a change");
+        assert_eq!(
+            applied(heads, desired, &changes),
+            layout,
+            "decide/apply agree"
+        );
+        changes
+    }
+
     #[test]
     fn a_position_change_is_applied() {
+        // DP-3 (a strip output) is re-stripped from DP-1's new right edge and pinned there.
         let mut a = enable(1);
         a.position = Some((-1920, 0));
-        let out = decide(5, &two(), 5, &reqs(a, enable(2)));
         assert_eq!(
-            out,
-            Outcome::Succeeded(vec![
-                HeadChange {
-                    name: "DP-1".into(),
-                    position: Some((-1920, 0)),
-                    scale_120: None,
-                },
-                HeadChange {
-                    name: "DP-3".into(),
-                    position: Some((1920, 0)),
-                    scale_120: None,
-                }
-            ])
+            succeeds(&two(), &none(), &reqs(a, enable(2))),
+            vec![
+                change("DP-1", Some((-1920, 0)), None),
+                change("DP-3", Some((0, 0)), None),
+            ]
         );
     }
 
     #[test]
     fn a_live_move_pins_every_head_at_its_candidate() {
-        // DP-3 is a strip output at 0; DP-1 moves to 3840. Both are pinned where validated.
+        // DP-3 is a strip output at 0 (its echoed setter is dropped); DP-1 moves to 3840 and the
+        // strip restarts at its right edge. Both are pinned where the planner put them.
         let heads = vec![head(1, "DP-1", 1920), head(2, "DP-3", 0)];
         let mut a = enable(1);
         a.position = Some((3840, 0));
         let mut b = enable(2);
         b.position = Some((0, 0));
         assert_eq!(
-            decide(1, &heads, 1, &reqs(a, b)),
-            Outcome::Succeeded(vec![
-                HeadChange {
-                    name: "DP-1".into(),
-                    position: Some((3840, 0)),
-                    scale_120: None,
-                },
-                HeadChange {
-                    name: "DP-3".into(),
-                    position: Some((0, 0)),
-                    scale_120: None,
-                },
-            ])
+            succeeds(&heads, &none(), &reqs(a, b)),
+            vec![
+                change("DP-1", Some((3840, 0)), None),
+                change("DP-3", Some((5760, 0)), None),
+            ]
         );
+    }
+
+    #[test]
+    fn a_scale_only_change_keeps_a_configured_nonzero_origin() {
+        // The agreement fixture: one output configured at (100, 50), no live override.
+        let mut h = head(1, "DP-1", 100);
+        h.position = (100, 50);
+        let desired = want(&[("DP-1", (100, 50))]);
+        let mut a = enable(1);
+        a.scale = Some(2.0);
+        let reqs = [Requested::Enable(a)];
+        assert_eq!(
+            succeeds(std::slice::from_ref(&h), &desired, &reqs),
+            vec![change("DP-1", None, Some(240))]
+        );
+        let (_, layout) = decide_layout(1, std::slice::from_ref(&h), &desired, 1, &reqs);
+        assert_eq!(layout[0].position, (100, 50));
+    }
+
+    #[test]
+    fn echoed_position_setters_do_not_change_a_scale_outcome() {
+        // Two adjacent strip outputs; DP-1 rescales so DP-3 re-strips. Echoing both current
+        // origins gives the same outcome as sending no position at all.
+        let mut a = enable(1);
+        a.scale = Some(2.0);
+        let plain = succeeds(&two(), &none(), &reqs(a.clone(), enable(2)));
+        a.position = Some((0, 0));
+        let mut b = enable(2);
+        b.position = Some((1920, 0));
+        assert_eq!(succeeds(&two(), &none(), &reqs(a, b)), plain);
+        assert_eq!(plain, vec![change("DP-1", None, Some(240))]);
+    }
+
+    #[test]
+    fn duplicate_names_scale_elsewhere_but_never_move() {
+        // Heads 1 and 2 share DP-1, both configured; 3 is unrelated.
+        let heads = vec![
+            head(1, "DP-1", 0),
+            head(2, "DP-1", 1920),
+            head(3, "DP-3", 3840),
+        ];
+        let desired = want(&[("DP-1", (0, 0))]);
+        let three = |r3: HeadRequest| {
+            vec![
+                Requested::Enable(enable(1)),
+                Requested::Enable(enable(2)),
+                Requested::Enable(r3),
+            ]
+        };
+        let mut c = enable(3);
+        c.scale = Some(2.0);
+        assert_eq!(
+            succeeds(&heads, &desired, &three(c)),
+            vec![change("DP-3", None, Some(240))]
+        );
+        let mut c = enable(3);
+        c.position = Some((9000, 0));
+        assert_eq!(
+            decide(1, &heads, &desired, 1, &three(c)),
+            Outcome::Failed("duplicate output name")
+        );
+        // E1: decide and topology reflow pick the same primary for the same membership.
+        let mut c = enable(3);
+        c.scale = Some(2.0);
+        let (_, layout) = decide_layout(1, &heads, &desired, 1, &three(c));
+        let reflow = plan_reflow(&plan_members(&heads, |h| h.scale), &desired);
+        let at =
+            |ps: &[Placement<u64>], key: u64| ps.iter().find(|p| p.key == key).map(|p| p.position);
+        for key in [1, 2] {
+            assert_eq!(at(&layout, key), at(&reflow.positions, key), "head {key}");
+        }
+        assert_eq!(
+            at(&layout, 1),
+            Some((0, 0)),
+            "the lower head id is the primary"
+        );
+        assert!(reflow.fallbacks.is_empty());
+    }
+
+    #[test]
+    fn a_pre_map_duplicate_gets_no_override() {
+        // Adoption computes the scale before the output enters the Space: DP-1 (head 1) is mapped
+        // with a live override; a second DP-1 (head 2) being adopted is not its primary.
+        let mut overrides = OutputOverrides::default();
+        overrides.install(&change("DP-1", Some((10, 0)), Some(240)));
+        let mapped = [("DP-1", 1)];
+        let primary = |rank| crate::output_layout::is_primary("DP-1", rank, mapped.into_iter());
+        assert_eq!(
+            overrides.effective("DP-1", primary(2)),
+            OutputOverride::default()
+        );
+        assert_eq!(overrides.effective("DP-1", primary(1)).scale_120, Some(240));
+        // Once the primary is gone the survivor is the primary of the planned membership.
+        assert!(crate::output_layout::is_primary(
+            "DP-1",
+            2,
+            std::iter::empty()
+        ));
+    }
+
+    #[test]
+    fn a_changed_origin_out_of_range_fails() {
+        // Moving DP-1 to x=65536 would re-strip DP-3 to 67456.
+        let mut a = enable(1);
+        a.position = Some((OUTPUT_POSITION_MAX, 0));
+        assert_eq!(
+            decide(1, &two(), &none(), 1, &reqs(a, enable(2))),
+            Outcome::Failed("position out of range")
+        );
+        // A scale-only change that pushes a strip output past 65536 fails too.
+        let heads = vec![head(1, "DP-1", 63_000), head(2, "DP-3", 64_920)];
+        let desired = want(&[("DP-1", (63_000, 0))]);
+        let mut a = enable(1);
+        a.scale = Some(0.5);
+        assert_eq!(
+            decide(1, &heads, &desired, 1, &reqs(a, enable(2))),
+            Outcome::Failed("position out of range")
+        );
+    }
+
+    #[test]
+    fn a_standing_config_fallback_does_not_fail_an_unrelated_change() {
+        // DP-1 and DP-3 are configured to overlap: DP-3 already fell back to the strip.
+        let heads = vec![head(1, "DP-1", 0), head(2, "DP-3", 1920)];
+        let desired = want(&[("DP-1", (0, 0)), ("DP-3", (100, 0))]);
+        let mut a = enable(1);
+        a.scale = Some(1.0);
+        let mut b = enable(2);
+        b.scale = Some(1.5);
+        assert_eq!(
+            succeeds(&heads, &desired, &reqs(a, b)),
+            vec![change("DP-3", None, Some(180))]
+        );
+    }
+
+    #[test]
+    fn a_reload_of_output_blocks_clears_overrides() {
+        let mut om = OutputManagement::default();
+        assert!(!om.reload_output_blocks(true), "nothing to clear");
+        om.overrides.install(&change("DP-1", Some((5, 5)), None));
+        assert!(
+            !om.reload_output_blocks(false),
+            "an unrelated reload keeps them"
+        );
+        assert!(!om.overrides.is_empty());
+        assert!(om.reload_output_blocks(true));
+        assert!(om.overrides.is_empty());
+    }
+
+    #[test]
+    fn publication_coalesces_per_iteration_and_never_leaves_a_stale_serial() {
+        let mut t = SnapshotTracker::default();
+        let _ = t.update(vec![head(1, "DP-1", 0)]);
+        let sent = SentState::of(&t);
+        // Several changes in one iteration: one update, the net delta, the last serial.
+        let _ = t.update(two());
+        let mut moved = two();
+        moved[1].position = (2000, 0);
+        let _ = t.update(moved.clone());
+        let up = sent.pending(&t).expect("an update");
+        assert_eq!(up.serial, 3);
+        assert_eq!(up.added, vec![moved[1].clone()]);
+        assert!(up.finished.is_empty() && up.changed.is_empty());
+        assert!(SentState::of(&t).pending(&t).is_none(), "sent: up to date");
+        // A bind between two changes in one iteration gets the first state at bind and only the
+        // second change at the tail.
+        let bound = SentState::of(&t);
+        let mut scaled = moved.clone();
+        scaled[0].scale = 2.0;
+        let _ = t.update(scaled.clone());
+        let up = bound.pending(&t).expect("an update");
+        assert_eq!(up.changed, vec![(moved[0].clone(), scaled[0].clone())]);
+        assert!(up.added.is_empty() && up.finished.is_empty());
+        // A delta that nets to empty still carries the new serial.
+        let before = SentState::of(&t);
+        let _ = t.update(moved.clone());
+        let _ = t.update(scaled);
+        let up = before.pending(&t).expect("behind the serial");
+        assert!(up.added.is_empty() && up.changed.is_empty() && up.finished.is_empty());
+        assert_eq!(up.serial, t.serial);
     }
 
     #[test]
@@ -1242,7 +1704,7 @@ mod tests {
         b.scale = Some(1.25);
         let mut a = enable(1);
         a.scale = Some(1.0);
-        let out = decide(1, &two(), 1, &reqs(a, b));
+        let out = decide(1, &two(), &none(), 1, &reqs(a, b));
         assert_eq!(
             out,
             Outcome::Succeeded(vec![HeadChange {
@@ -1268,7 +1730,7 @@ mod tests {
             refresh: 0,
         });
         assert_eq!(
-            decide(1, &two(), 1, &reqs(a, b)),
+            decide(1, &two(), &none(), 1, &reqs(a, b)),
             Outcome::Succeeded(vec![])
         );
     }
@@ -1276,11 +1738,11 @@ mod tests {
     #[test]
     fn a_stale_serial_or_gone_head_is_cancelled() {
         assert_eq!(
-            decide(2, &two(), 1, &reqs(enable(1), enable(2))),
+            decide(2, &two(), &none(), 1, &reqs(enable(1), enable(2))),
             Outcome::Cancelled
         );
         assert_eq!(
-            decide(2, &two(), 2, &reqs(enable(1), enable(9))),
+            decide(2, &two(), &none(), 2, &reqs(enable(1), enable(9))),
             Outcome::Cancelled
         );
     }
@@ -1288,7 +1750,7 @@ mod tests {
     #[test]
     fn an_omitted_head_is_unconfigured() {
         assert_eq!(
-            decide(1, &two(), 1, &[Requested::Enable(enable(1))]),
+            decide(1, &two(), &none(), 1, &[Requested::Enable(enable(1))]),
             Outcome::UnconfiguredHead
         );
     }
@@ -1298,32 +1760,50 @@ mod tests {
         let mut a = enable(1);
         a.position = Some((OUTPUT_POSITION_MAX + 1, 0));
         assert!(matches!(
-            decide(1, &two(), 1, &reqs(a, enable(2))),
+            decide(1, &two(), &none(), 1, &reqs(a, enable(2))),
             Outcome::Failed(_)
         ));
         let mut a = enable(1);
-        a.scale = Some(OUTPUT_SCALE_MAX + 1.0);
+        a.scale = Some(crucible_config::OUTPUT_SCALE_MAX + 1.0);
         assert!(matches!(
-            decide(1, &two(), 1, &reqs(a, enable(2))),
+            decide(1, &two(), &none(), 1, &reqs(a, enable(2))),
             Outcome::Failed(_)
         ));
     }
 
     #[test]
-    fn overlap_fails() {
+    fn overlap_with_a_positioned_output_fails() {
+        // DP-3 is configured at 1920; DP-1 moving onto it would push DP-3 (later by name) off its
+        // slot: a new fallback.
+        let desired = want(&[("DP-3", (1920, 0))]);
         let mut a = enable(1);
         a.position = Some((100, 0));
         assert_eq!(
-            decide(1, &two(), 1, &reqs(a, enable(2))),
+            decide(1, &two(), &desired, 1, &reqs(a, enable(2))),
             Outcome::Failed("outputs would overlap")
         );
-        // Scaling DP-1 down (larger logical size) overlaps DP-3 too.
+        // A move onto a positioned output that wins by name is not honoured either.
+        let mut b = enable(2);
+        b.position = Some((100, 0));
+        let desired = want(&[("DP-1", (0, 0))]);
+        assert_eq!(
+            decide(1, &two(), &desired, 1, &reqs(enable(1), b)),
+            Outcome::Failed("outputs would overlap")
+        );
+    }
+
+    #[test]
+    fn a_scale_only_change_re_strips_its_neighbour() {
+        // Scaling DP-1 down (larger logical size) used to be refused as an overlap with DP-3; the
+        // planner re-strips DP-3 to DP-1's new right edge, the same layout apply produces.
         let mut a = enable(1);
         a.scale = Some(0.5);
         assert_eq!(
-            decide(1, &two(), 1, &reqs(a, enable(2))),
-            Outcome::Failed("outputs would overlap")
+            succeeds(&two(), &none(), &reqs(a.clone(), enable(2))),
+            vec![change("DP-1", None, Some(60))]
         );
+        let (_, layout) = decide_layout(1, &two(), &none(), 1, &reqs(a, enable(2)));
+        assert_eq!(layout[1].position, (3840, 0));
     }
 
     #[test]
@@ -1331,7 +1811,7 @@ mod tests {
         let mut a = enable(1);
         a.mode = Some(ModeRequest::Listed(1));
         assert!(matches!(
-            decide(1, &two(), 1, &reqs(a, enable(2))),
+            decide(1, &two(), &none(), 1, &reqs(a, enable(2))),
             Outcome::Failed(_)
         ));
         let mut a = enable(1);
@@ -1341,23 +1821,26 @@ mod tests {
             refresh: 0,
         });
         assert!(matches!(
-            decide(1, &two(), 1, &reqs(a, enable(2))),
+            decide(1, &two(), &none(), 1, &reqs(a, enable(2))),
             Outcome::Failed(_)
         ));
         let mut a = enable(1);
         a.transform = Some(Transform::_90);
         assert!(matches!(
-            decide(1, &two(), 1, &reqs(a, enable(2))),
+            decide(1, &two(), &none(), 1, &reqs(a, enable(2))),
             Outcome::Failed(_)
         ));
         let mut a = enable(1);
         a.adaptive_sync = Some(true);
         assert!(matches!(
-            decide(1, &two(), 1, &reqs(a, enable(2))),
+            decide(1, &two(), &none(), 1, &reqs(a, enable(2))),
             Outcome::Failed(_)
         ));
         let reqs = vec![Requested::Disable(1), Requested::Enable(enable(2))];
-        assert!(matches!(decide(1, &two(), 1, &reqs), Outcome::Failed(_)));
+        assert!(matches!(
+            decide(1, &two(), &none(), 1, &reqs),
+            Outcome::Failed(_)
+        ));
     }
 
     #[test]
@@ -1367,7 +1850,7 @@ mod tests {
         let mut b = enable(2);
         b.position = Some((1920, 1080));
         assert!(matches!(
-            decide(1, &heads, 1, &reqs(enable(1), b)),
+            decide(1, &heads, &none(), 1, &reqs(enable(1), b)),
             Outcome::Failed(_)
         ));
     }
@@ -1405,7 +1888,7 @@ mod tests {
         assert!(t.update(two()).is_some());
         assert_eq!(t.serial, 2);
         assert_eq!(
-            decide(t.serial, &t.heads, 1, &reqs(enable(1), enable(2))),
+            decide(t.serial, &t.heads, &none(), 1, &reqs(enable(1), enable(2))),
             Outcome::Cancelled
         );
         // A mode replacement bumps it again.
@@ -1414,23 +1897,25 @@ mod tests {
         let old = t.update(heads).expect("changed");
         assert_eq!(t.serial, 3);
         assert_ne!(old[0].modes, t.heads[0].modes);
-        // At the current serial: invalid (overlap) and unsupported (transform) fail; valid applies.
+        // At the current serial (DP-3 configured at 1920): invalid (overlap) and unsupported
+        // (transform) fail; valid applies.
+        let desired = want(&[("DP-3", (1920, 0))]);
         let mut a = enable(1);
         a.position = Some((10, 0));
         assert!(matches!(
-            decide(3, &t.heads, 3, &reqs(a, enable(2))),
+            decide(3, &t.heads, &desired, 3, &reqs(a, enable(2))),
             Outcome::Failed(_)
         ));
         let mut a = enable(1);
         a.transform = Some(Transform::Flipped180);
         assert!(matches!(
-            decide(3, &t.heads, 3, &reqs(a, enable(2))),
+            decide(3, &t.heads, &desired, 3, &reqs(a, enable(2))),
             Outcome::Failed(_)
         ));
         let mut b = enable(2);
         b.position = Some((2560, 0));
         assert!(
-            matches!(decide(3, &t.heads, 3, &reqs(enable(1), b)), Outcome::Succeeded(c) if c.len() == 2)
+            matches!(decide(3, &t.heads, &desired, 3, &reqs(enable(1), b)), Outcome::Succeeded(c) if c.len() == 2)
         );
     }
 

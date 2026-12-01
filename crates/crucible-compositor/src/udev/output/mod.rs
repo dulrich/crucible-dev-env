@@ -4,7 +4,7 @@
 //! This module owns everything between a DRM connector and CDE's model of an output:
 //! [`UdevOutputId`] (the `(device, crtc)` identity stamped into every output's user data),
 //! [`SurfaceData`] (the per-CRTC swapchain and `wl_output` global), and the execution of the
-//! transition plans computed by [`super::plan`]. Placement arithmetic lives in the planner; this
+//! transition plans computed by [`crate::output_layout`]. Placement arithmetic lives in the planner; this
 //! module only applies it, and it binds outputs to the model exclusively through the controller
 //! methods on [`CrucibleState`] (`register_output`/`unregister_output`/`sync_output_rect`/
 //! `apply_layout`) — it never reaches into `layout.world` itself.
@@ -44,8 +44,8 @@ use crate::{
     state::CrucibleState,
 };
 
-use super::plan::{self, DesiredPositions, MappedOutput, OutputPlan};
 use super::{OutputElements, UdevData};
+use crate::output_layout::{self as plan, DesiredPositions, MappedOutput, OutputPlan};
 mod adopt;
 mod records;
 
@@ -67,6 +67,7 @@ pub(super) fn output_strip(space: &Space<WindowElement>) -> Vec<MappedOutput<Ude
             Some(MappedOutput {
                 key,
                 name: output.name(),
+                rank: crate::output_management::output_head_id(output),
                 width: geometry.map(|geo| geo.size.w).unwrap_or(0),
                 height: geometry.map(|geo| geo.size.h).unwrap_or(0),
                 position: geometry.map(|geo| (geo.loc.x, geo.loc.y)).unwrap_or((0, 0)),
@@ -169,9 +170,9 @@ fn apply_positions(state: &mut CrucibleState<UdevData>, plan: &OutputPlan<UdevOu
         // new Space position.
         state.relayout_output(&output);
     }
-    // Output positions/sizes changed: re-assert the model-driven projection (idempotent).
+    // Output positions/sizes changed: re-assert the model-driven projection (idempotent). The
+    // head advertisement follows in the dispatch tail.
     state.apply_layout();
-    state.output_layout_changed();
 }
 
 /// Moves the existing outputs a connect plan displaced (`survivor_reflow`), leaving the addition

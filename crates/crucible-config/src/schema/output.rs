@@ -7,6 +7,18 @@ use crate::model::{
 };
 use crate::reader::{ChildRules, NodeReader};
 
+/// `scale` in 1/120 steps when it lies in `OUTPUT_SCALE_MIN..=OUTPUT_SCALE_MAX` (inclusive; NaN is
+/// outside), else `None`: the one range check and quantisation shared by the `output` block's
+/// `scale` and a live `zwlr_output_manager_v1` request.
+#[must_use]
+pub fn scale_120_from_f64(scale: f64) -> Option<u32> {
+    if !(OUTPUT_SCALE_MIN..=OUTPUT_SCALE_MAX).contains(&scale) {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Some((scale * f64::from(OUTPUT_SCALE_STEPS)).round() as u32)
+}
+
 pub(super) fn parse_output(node: NodeReader<'_>) -> Result<(String, OutputConfig), ConfigError> {
     node.no_properties()?;
     let name = node.nonempty_string_arg("a connector name string", "connector name")?;
@@ -16,17 +28,12 @@ pub(super) fn parse_output(node: NodeReader<'_>) -> Result<(String, OutputConfig
         match child.name() {
             "scale" => {
                 let n = child.float_arg()?;
-                if !(OUTPUT_SCALE_MIN..=OUTPUT_SCALE_MAX).contains(&n) {
-                    return Err(child.invalid(
+                out.scale_120 = scale_120_from_f64(n).ok_or_else(|| {
+                    child.invalid(
                         "argument",
                         format!("{n} is outside {OUTPUT_SCALE_MIN}..={OUTPUT_SCALE_MAX}"),
-                    ));
-                }
-                let steps = (n * f64::from(OUTPUT_SCALE_STEPS)).round();
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                {
-                    out.scale_120 = steps as u32;
-                }
+                    )
+                })?;
             }
             "position" => {
                 out.position = Some(child.int_pair_in(

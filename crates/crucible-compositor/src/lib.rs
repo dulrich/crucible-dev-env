@@ -105,6 +105,9 @@ pub mod identity_protocol;
 /// The `zwlr_output_manager_v1` server (live output position and scale, plan 53).
 pub mod output_management;
 
+/// The pure output placement planner shared by both backends and live output management.
+pub(crate) mod output_layout;
+
 /// Built-in screenshots: offscreen capture and PNG encoding (plan 34).
 pub mod capture;
 

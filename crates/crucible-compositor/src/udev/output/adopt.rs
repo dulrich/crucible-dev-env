@@ -12,6 +12,8 @@ impl CrucibleState<UdevData> {
         connector: connector::Info,
         crtc: crtc::Handle,
     ) {
+        // A connect is a geometry change: an active snip ends before anything is mapped.
+        self.begin_geometry_change();
         let Some(device) = self.backend_data.backends.get(&node) else {
             return;
         };
@@ -98,6 +100,7 @@ impl CrucibleState<UdevData> {
             plan::MappedOutput {
                 key: id,
                 name: output.name(),
+                rank: crate::output_management::output_head_id(&output),
                 width,
                 height,
                 position: (0, 0),
@@ -145,7 +148,6 @@ impl CrucibleState<UdevData> {
         // Strip outputs the new output displaced move now (a positioned output returning pushes
         // an unpositioned neighbour along the strip).
         super::apply_survivor_reflow(self, &connect);
-        self.output_layout_changed();
 
         // Start-up (plan 44): the first commit waits for this output's wallpaper buffer, or for
         // the adoption timeout. An output connected later adopts at once, as before.
@@ -365,6 +367,9 @@ impl CrucibleState<UdevData> {
             &[id],
             &plan::DesiredPositions::new(),
         );
+        if !plan.remove.is_empty() {
+            self.begin_geometry_change();
+        }
         // Only the removal is applied here; the rescan that reports it reflows once afterwards.
         for key in &plan.remove {
             drop_mapped_output(self, *key);

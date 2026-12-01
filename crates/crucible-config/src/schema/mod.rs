@@ -9,6 +9,7 @@ mod input_device;
 mod keyboard;
 mod night_light;
 mod output;
+pub use output::scale_120_from_f64;
 mod overlay;
 mod screenshot;
 mod surface;

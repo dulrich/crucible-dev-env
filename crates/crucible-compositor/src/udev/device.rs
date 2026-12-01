@@ -44,8 +44,9 @@ use tracing::{debug, error, info, warn};
 
 use crate::state::CrucibleState;
 
+use super::UdevData;
 use super::output::{self, PendingAdoption, SurfaceData, UdevOutputId};
-use super::{UdevData, plan};
+use crate::output_layout as plan;
 
 /// Color formats CDE asks the DRM compositor to use, in preference order.
 ///
@@ -439,8 +440,11 @@ impl CrucibleState<UdevData> {
             }
         }
 
-        // Re-lay all outputs left-to-right and re-arrange layer maps.
-        output::reflow_outputs(self);
+        // Re-apply effective scales (a departed primary promotes its duplicate-named survivor),
+        // then re-lay all outputs left-to-right and re-arrange layer maps.
+        if !self.reconcile_output_geometry() {
+            output::reflow_outputs(self);
+        }
     }
 
     /// Drops all state for a removed DRM device (GPU unplugged or session torn down).
@@ -462,7 +466,12 @@ impl CrucibleState<UdevData> {
             .collect();
         let desired = output::desired_output_positions(self);
         let plan = plan::plan_disconnect(&output::output_strip(&self.space), &departing, &desired);
+        if !plan.remove.is_empty() {
+            self.begin_geometry_change();
+        }
         output::apply_plan(self, &plan);
+        // A survivor promoted to primary of its connector name takes its live scale override now.
+        self.reconcile_output_geometry();
 
         self.night_light.cache.remove_where(|(n, _)| *n == node);
         if let Some(backend_data) = self.backend_data.backends.remove(&node) {

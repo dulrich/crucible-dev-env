@@ -395,9 +395,11 @@ impl<B: Backend + 'static> CrucibleState<B> {
         }
     }
 
-    /// Cancels an active snip through its normal cleanup before a committed output geometry
-    /// change (its frozen frames and output rects would be stale).
-    pub(crate) fn cancel_snip_for_geometry(&mut self) {
+    /// Marks the start of a committed output geometry change (live apply, scale/position
+    /// reconcile, hotplug, winit resize). Called once per change, *before* the mutation and never
+    /// deferred to the dispatch tail: an active snip ends through its normal cleanup (its frozen
+    /// frames and output rects would be stale).
+    pub(crate) fn begin_geometry_change(&mut self) {
         if self.snip.is_some() {
             info!(reason = "output geometry changed", "snip: ended");
             self.end_snip();

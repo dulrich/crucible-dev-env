@@ -111,23 +111,26 @@ impl Backend for WinitData {
 
     fn update_led_state(&mut self, _led_state: smithay::input::keyboard::LedState) {}
 
-    /// Re-maps the single output at its effective origin (live override, else config, else
-    /// `(0,0)`), so a live apply moves the Space and the `Output` state together, then re-lays it.
+    /// Re-maps the single output at its planned origin (the one placement engine over the
+    /// effective projection: live override, else config, else the strip at `(0,0)`), so a live apply moves the Space and the `Output` state together, then re-lays it.
     fn outputs_changed(state: &mut CrucibleState<Self>) {
         let outputs: Vec<Output> = state.space.outputs().cloned().collect();
         for output in &outputs {
-            remap_at_effective_origin(state, output);
+            remap_at_planned_origin(state, output);
             state.relayout_output(output);
         }
         state.apply_layout();
     }
 }
 
-/// Maps `output` at its effective origin in both the Space and the `Output` state.
-fn remap_at_effective_origin(state: &mut CrucibleState<WinitData>, output: &Output) {
+/// Maps `output` at its planned origin in both the Space and the `Output` state.
+fn remap_at_planned_origin(state: &mut CrucibleState<WinitData>, output: &Output) {
     let position = state
-        .effective_output_position(&output.name())
-        .unwrap_or((0, 0));
+        .plan_output_layout(std::slice::from_ref(output), |o| {
+            o.current_scale().fractional_scale()
+        })
+        .first()
+        .map_or((0, 0), |(_, at)| *at);
     output.change_current_state(None, None, None, Some(position.into()));
     state.space.map_output(output, position);
 }
@@ -263,11 +266,10 @@ pub fn run_winit_mode(greeter: Option<crate::greeter::GreeterSetup>) -> i32 {
     state
         .shm_state
         .update_formats(state.backend_data.backend.renderer().shm_formats());
-    remap_at_effective_origin(&mut state, &output);
+    remap_at_planned_origin(&mut state, &output);
     // Adopt the model's initial output for this single winit output and size it to its logical
     // size (the window's pixels divided by the configured scale).
     state.register_output(&output);
-    state.output_layout_changed();
     // XWayland for a session (on readiness it exports `DISPLAY` and attaches the X11 window
     // manager; see `crate::xwayland`), then the mode's ready rule.
     state.finish_mode_start(ready_fd);
@@ -278,17 +280,17 @@ pub fn run_winit_mode(greeter: Option<crate::greeter::GreeterSetup>) -> i32 {
     while state.running.load(std::sync::atomic::Ordering::SeqCst) {
         let status = winit.dispatch_new_events(|event| match event {
             WinitEvent::Resized { size, .. } => {
+                state.begin_geometry_change();
                 let mode = Mode {
                     size,
                     refresh: 60_000,
                 };
                 output.change_current_state(Some(mode), None, None, None);
                 output.set_preferred(mode);
-                remap_at_effective_origin(&mut state, &output);
+                remap_at_planned_origin(&mut state, &output);
                 // Keep the model's stored rect in sync, then re-tile (model-driven, idempotent).
                 state.sync_output_rect(&output);
                 state.apply_layout();
-                state.output_layout_changed();
             }
             WinitEvent::CloseRequested => {
                 state
@@ -398,6 +400,8 @@ pub fn run_winit_mode(greeter: Option<crate::greeter::GreeterSetup>) -> i32 {
         } else {
             state.space.refresh();
             state.popups.cleanup();
+            // Publish this iteration's output changes to bound output managers, coalesced.
+            state.publish_output_heads();
             display_handle.flush_clients().unwrap();
         }
     }

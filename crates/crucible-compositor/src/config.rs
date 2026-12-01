@@ -296,19 +296,19 @@ impl<B: Backend + 'static> CrucibleState<B> {
         }
         crate::lock_config::write_swaylock_config(&config);
         crate::greeter::publish::publish_for_env(&config);
-        let mut positions_changed = output_positions(&self.config) != output_positions(&config);
         // A reload that changed an `output` block clears the live overrides (plan 53); an
         // unrelated reload keeps them.
-        if self.config.outputs != config.outputs && !self.output_management.overrides.is_empty() {
+        if self
+            .output_management
+            .reload_output_blocks(self.config.outputs != config.outputs)
+        {
             info!("output blocks changed; clearing the live output overrides");
-            self.output_management.overrides = crate::output_management::OutputOverrides::default();
-            positions_changed = true;
         }
         self.config = config;
         if delta.idle {
             self.idle.machine.reset();
         }
-        self.apply_output_scales(positions_changed);
+        self.reconcile_output_geometry();
         if delta.warm {
             self.warm_config_changed();
         }
@@ -363,56 +363,69 @@ impl<B: Backend + 'static> CrucibleState<B> {
         }
     }
 
-    /// Re-applies the effective scale (live override, else config) to every mapped output; when any output's scale changed or
-    /// `positions_changed` (a config reload changed an `output` block's `position`), reflows the outputs through the backend ([`Backend::outputs_changed`]) and re-places an open
-    /// overlay. A scale change is a geometry change (plan 12 invariant).
-    pub fn apply_output_scales(&mut self, positions_changed: bool) {
-        let mut changed = positions_changed;
+    /// Reconciles every mapped output's geometry with the effective settings: compares each
+    /// output's effective scale (live override, else config) and its planned position (the one
+    /// placement engine over the effective projection — strip outputs have no override, and move
+    /// when a neighbour rescales) with its current `Output` state. On any difference it begins a
+    /// geometry change (before mutating), applies the scales, reflows through the backend
+    /// ([`Backend::outputs_changed`]: re-maps, re-arranges layer maps, re-syncs model rects and
+    /// re-applies the layout), invalidates the projection (windows are re-configured) and
+    /// re-places an open overlay. A scale change is a geometry change (plan 12 invariant).
+    /// Returns whether anything changed.
+    pub fn reconcile_output_geometry(&mut self) -> bool {
         let outputs: Vec<_> = self.space.outputs().cloned().collect();
+        let scales: Vec<_> = outputs
+            .iter()
+            .map(|o| self.effective_output_scale(o))
+            .collect();
+        let wanted = |o: &smithay::output::Output| {
+            outputs
+                .iter()
+                .position(|x| x == o)
+                .map_or(o.current_scale().fractional_scale(), |i| {
+                    scales[i].fractional_scale()
+                })
+        };
+        let planned = self.plan_output_layout(&outputs, wanted);
+        let rescaled = |i: usize| {
+            outputs[i].current_scale().fractional_scale() != scales[i].fractional_scale()
+        };
+        let moved = |(o, at): &(smithay::output::Output, (i32, i32))| {
+            let loc = o.current_location();
+            (loc.x, loc.y) != *at
+        };
+        if !(0..outputs.len()).any(rescaled) && !planned.iter().any(moved) {
+            return false;
+        }
+        self.begin_geometry_change();
+        for (i, output) in outputs.iter().enumerate() {
+            if rescaled(i) {
+                info!(output = %output.name(), scale = scales[i].fractional_scale(), "output scale");
+                output.change_current_state(None, None, Some(scales[i]), None);
+            }
+        }
+        self.invalidate_projection();
+        B::outputs_changed(self);
+        self.replace_mapped_overlay();
+        // Repaint every output so the next frame's walk sends the new preferred scales.
         for output in &outputs {
-            let wanted = self.effective_output_scale(output);
-            if output.current_scale().fractional_scale() != wanted.fractional_scale() {
-                info!(output = %output.name(), scale = wanted.fractional_scale(), "output scale");
-                output.change_current_state(None, None, Some(wanted), None);
-                changed = true;
-            }
+            self.backend_data.reset_buffers(output);
         }
-        if changed {
-            self.cancel_snip_for_geometry();
-            self.invalidate_projection();
-            B::outputs_changed(self);
-            self.replace_mapped_overlay();
-            // Repaint every output so the next frame's walk sends the new preferred scales.
-            let outputs: Vec<_> = self.space.outputs().cloned().collect();
-            for output in &outputs {
-                self.backend_data.reset_buffers(output);
-            }
-        }
-        self.output_layout_changed();
+        true
     }
 }
 
-/// The configured `position` of every `output` block that has one, by connector name.
-fn output_positions(config: &Config) -> Vec<(&str, (i32, i32))> {
-    config
-        .outputs
-        .iter()
-        .filter_map(|(name, output)| Some((name.as_str(), output.position?)))
-        .collect()
-}
-
-/// The scale `connector` gets from `config`: `Scale::Fractional` of its `output` block, 1 when
-/// unlisted. Smithay derives the `wl_output` integer scale (ceil) and the xdg-output logical size
-/// from it.
+/// The scale `connector` gets from `config`: its `output` block's, 1 when unlisted, through the
+/// one [`scale_from_120`](crate::output_management::scale_from_120) conversion. Smithay derives
+/// the `wl_output` integer scale (ceil) and the xdg-output logical size from it.
 #[must_use]
 pub fn configured_scale(config: &Config, connector: &str) -> smithay::output::Scale {
-    let scale = config.output_scale(connector);
-    if scale == 1.0 {
-        // Exactly today's default output state when no `output` block applies.
-        smithay::output::Scale::Integer(1)
-    } else {
-        smithay::output::Scale::Fractional(scale)
-    }
+    crate::output_management::scale_from_120(
+        config
+            .outputs
+            .get(connector)
+            .map_or(crucible_config::OUTPUT_SCALE_STEPS, |o| o.scale_120),
+    )
 }
 
 #[cfg(test)]

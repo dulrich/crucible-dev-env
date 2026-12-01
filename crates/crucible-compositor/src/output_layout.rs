@@ -1,4 +1,6 @@
-//! Pure planning of connector/output transitions for the `udev` backend.
+//! The one output placement engine: pure planning of output layouts, shared by the `udev`
+//! backend (connector transitions), the `winit` backend and live output management (`decide`
+//! validates a request with the same planner apply then runs).
 //!
 //! Everything a connector connect/disconnect changes about CDE's *output topology* is decided
 //! here, on plain data: an opaque key per output plus its connector name, logical size and
@@ -18,16 +20,21 @@
 //! classic top-row strip: a connect appends at the right edge and a disconnect closes the gap.
 //! All arithmetic is checked; an overflow never panics.
 //!
+//! **Duplicate connector names** (plan 53): among members sharing a name, only the *primary* (the
+//! lowest [`MappedOutput::rank`] in the membership being planned) gets the desired position; a
+//! secondary joins the strip and is not a fallback. Because the choice is made against the planned
+//! membership, a secondary whose primary departs is promoted in that same plan ([`is_primary`]).
+//!
 //! Outputs that share no edge with any other output are reported in [`OutputPlan::unreachable`]
 //! (the pointer only crosses between outputs that touch).
 //!
-//! The caller ([`super::output`], [`super::device`]) turns a plan into Smithay/DRM calls; it never
-//! recomputes positions itself.
+//! The callers (`udev::output`, `udev::device`, `winit`, `output_management`) turn a plan into
+//! Smithay calls; they never recompute positions themselves.
 
 use std::collections::BTreeMap;
 
 /// Desired output origins by connector name, in logical pixels.
-pub(super) type DesiredPositions = BTreeMap<String, (i32, i32)>;
+pub(crate) type DesiredPositions = BTreeMap<String, (i32, i32)>;
 
 /// The `y` of every strip output (outputs without a desired position). The strip is a single
 /// top-aligned row; only configured positions arrange outputs vertically.
@@ -35,14 +42,17 @@ const TOP_ROW_Y: i32 = 0;
 
 /// One output as it is mapped *right now*, from the planner's point of view.
 ///
-/// `K` is the caller's opaque identity for the output (the backend uses
-/// [`UdevOutputId`](super::output::UdevOutputId); tests use integers).
+/// `K` is the caller's opaque identity for the output (the udev backend uses its `UdevOutputId`,
+/// output management the head id; tests use integers).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct MappedOutput<K> {
+pub(crate) struct MappedOutput<K> {
     /// Opaque identity of the output.
     pub key: K,
     /// The connector name (`DP-1`), the key of the desired-position map.
     pub name: String,
+    /// Stable identity rank (the output-management head id): among members sharing `name`, the
+    /// lowest is the primary, the only one that gets a desired position.
+    pub rank: u64,
     /// The output's current logical width.
     pub width: i32,
     /// The output's current logical height.
@@ -53,7 +63,7 @@ pub(super) struct MappedOutput<K> {
 
 /// Where one output ends up once a plan is applied.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Placement<K> {
+pub(crate) struct Placement<K> {
     /// Opaque identity of the output.
     pub key: K,
     /// The output's origin after the transition.
@@ -66,7 +76,7 @@ pub(super) struct Placement<K> {
 /// `survivor_reflow` is the subset of it that actually moves, kept separate so the reason a
 /// transition disturbs unrelated outputs is visible (and testable) rather than implied.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct OutputPlan<K> {
+pub(crate) struct OutputPlan<K> {
     /// The output joining the layout, with the position it is mapped at.
     pub add: Vec<Placement<K>>,
     /// Outputs leaving the layout, in input order. Only outputs that are actually mapped
@@ -90,14 +100,14 @@ pub(super) struct OutputPlan<K> {
 impl<K> OutputPlan<K> {
     /// True when the transition changes nothing — no device, or a request against outputs that
     /// are not mapped.
-    pub(super) fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.add.is_empty() && self.remove.is_empty() && self.positions.is_empty()
     }
 }
 
 /// Plans a connector *connect*: `added` joins the layout (its `position` is ignored; its size
 /// matters only when it has a desired position).
-pub(super) fn plan_connect<K: Copy + PartialEq>(
+pub(crate) fn plan_connect<K: Copy + PartialEq>(
     current: &[MappedOutput<K>],
     added: MappedOutput<K>,
     desired: &DesiredPositions,
@@ -110,7 +120,7 @@ pub(super) fn plan_connect<K: Copy + PartialEq>(
 ///
 /// Keys that are not currently mapped are ignored, which is what makes a removal of an
 /// already-gone connector (or of a device that never mapped one) a no-op plan.
-pub(super) fn plan_disconnect<K: Copy + PartialEq>(
+pub(crate) fn plan_disconnect<K: Copy + PartialEq>(
     current: &[MappedOutput<K>],
     removed: &[K],
     desired: &DesiredPositions,
@@ -122,7 +132,7 @@ pub(super) fn plan_disconnect<K: Copy + PartialEq>(
 ///
 /// Used after a device rescan (a mode change can resize an output under us) and when the desired
 /// positions change.
-pub(super) fn plan_reflow<K: Copy + PartialEq>(
+pub(crate) fn plan_reflow<K: Copy + PartialEq>(
     current: &[MappedOutput<K>],
     desired: &DesiredPositions,
 ) -> OutputPlan<K> {
@@ -163,9 +173,17 @@ fn plan<K: Copy + PartialEq>(
     let survivors = members.len();
     members.extend(added.as_ref());
 
-    // Pass 1: positioned outputs, ascending connector name.
+    // Pass 1: positioned outputs (primaries only), ascending connector name.
     let mut order: Vec<usize> = (0..members.len())
-        .filter(|&i| desired.contains_key(&members[i].name))
+        .filter(|&i| {
+            let m = members[i];
+            desired.contains_key(&m.name)
+                && is_primary(
+                    &m.name,
+                    m.rank,
+                    members.iter().map(|o| (o.name.as_str(), o.rank)),
+                )
+        })
         .collect();
     order.sort_by(|&a, &b| members[a].name.cmp(&members[b].name));
     let mut slots: Vec<Option<(i32, i32)>> = vec![None; members.len()];
@@ -240,6 +258,18 @@ fn plan<K: Copy + PartialEq>(
     }
 }
 
+/// Whether the member `(name, rank)` is the primary of its connector name within `members` (the
+/// planned membership, which may or may not include the member itself): no other member with the
+/// same name has a lower rank. The one duplicate-name rule shared by the planner, live validation
+/// and the effective-override projection.
+pub(crate) fn is_primary<'a>(
+    name: &str,
+    rank: u64,
+    mut members: impl Iterator<Item = (&'a str, u64)>,
+) -> bool {
+    !members.any(|(n, r)| n == name && r < rank)
+}
+
 /// True when the half-open spans `[a0, a1)` and `[b0, b1)` share positive length.
 fn spans_overlap(a0: i64, a1: i64, b0: i64, b1: i64) -> bool {
     a0 < b1 && b0 < a1
@@ -282,6 +312,7 @@ mod tests {
         MappedOutput {
             key,
             name: format!("o{key}"),
+            rank: u64::from(key),
             width,
             height: 1080,
             position: (x, 0),
@@ -537,5 +568,23 @@ mod tests {
                 .unreachable
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_duplicate_name_positions_only_its_primary_and_promotes_a_survivor() {
+        // Two heads named A, both "configured": only the lower rank gets the slot; the secondary
+        // joins the strip and is not a fallback.
+        let desired = want(&[("A", (500, 0))]);
+        let first = named(1, "A", 1000, (500, 0));
+        let second = named(2, "A", 800, (1500, 0));
+        let plan = plan_reflow(&[first.clone(), second.clone()], &desired);
+        assert_eq!(plan.positions, vec![placed(1, 500), placed(2, 1500)]);
+        assert!(plan.fallbacks.is_empty());
+        // The primary departs: in that same plan the survivor is the primary of the planned
+        // membership and sits at the configured position (E1).
+        let plan = plan_disconnect(&[first, second], &[1], &desired);
+        assert_eq!(plan.positions, vec![placed(2, 500)]);
+        assert!(is_primary("A", 2, [("A", 2)].into_iter()));
+        assert!(!is_primary("A", 2, [("A", 1), ("A", 2)].into_iter()));
     }
 }

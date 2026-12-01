@@ -36,12 +36,12 @@
 //!   both `unsafe` EGL/GLES constructions;
 //! - [`output`] — connector ↔ [`Output`] lifecycle, the per-CRTC surface, and the execution of
 //!   transition plans against the `Space` and the layout model;
-//! - [`plan`] — the pure placement/transition rules, unit-tested with no DRM device present;
+//! - [`crate::output_layout`] — the pure placement/transition rules (crate level, shared with
+//!   `winit` and output management), unit-tested with no DRM device present;
 //! - [`render`] — compositing, frame submission, and VBlank-driven repaint scheduling.
 
 mod device;
 mod output;
-mod plan;
 mod render;
 
 use std::collections::HashMap;
@@ -731,6 +731,8 @@ pub fn run_udev_mode(greeter: Option<crate::greeter::GreeterSetup>) -> i32 {
         } else {
             state.space.refresh();
             state.popups.cleanup();
+            // Publish this iteration's output changes to bound output managers, coalesced.
+            state.publish_output_heads();
             display_handle.flush_clients().unwrap();
         }
     }
