@@ -4,6 +4,17 @@ All notable changes to Crucible Dev Env are recorded here, in the [Keep a Change
 
 CDE uses pre-1.0 semantic versioning: a breaking change to the config, `session.kdl` or the IPC protocol bumps the minor version; anything else bumps the patch.
 
+## 0.9.3 — 2026-11-30
+
+### Fixed
+
+- A restarted `cde-login` (after a crash or a kill) adopts the running session instead of starting a second greeter that knows nothing of it. The daemon keeps each user session's sockets, pipes and process handles in systemd's fd store, and the restarted daemon takes them back. The session keeps running, no greeter appears, and the VT is never switched. Logging out of an adopted session hands off to the greeter as usual.
+
+### Changed
+
+- At start-up, `cde-login` ends leftover CDE greeter sessions through logind, which signals only the processes in that login session. A CDE user session it cannot adopt, or any other process that has the greeter or session VT as its controlling terminal, stops start-up; the journal names it, and nothing else is signalled. `docs/greeter.md` describes the remedies.
+- The `cde-login.service` unit gains `NotifyAccess=main` and `FileDescriptorStoreMax=8`. The deploy stages the unit with the greeter files, and it takes effect after the root install and a daemon restart.
+
 ## 0.9.2 — 2026-11-30
 
 ### Fixed
