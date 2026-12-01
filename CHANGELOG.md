@@ -4,6 +4,15 @@ All notable changes to Crucible Dev Env are recorded here, in the [Keep a Change
 
 CDE uses pre-1.0 semantic versioning: a breaking change to the config, `session.kdl` or the IPC protocol bumps the minor version; anything else bumps the patch.
 
+## 0.9.1 — 2026-11-30
+
+### Fixed
+
+- A lock is confirmed only after every lit output has shown a frame rendered after the lock began. A page flip queued before the lock can no longer confirm it while the screen still shows unlocked content. The greeter hand-off wait applies the same rule.
+- After the lower-bandwidth fallback when a monitor is connected, or after a device reset, presentation feedback and fifo barriers on the other outputs no longer resolve against the previous frame. Every frame now carries its own id, and a page-flip completion that arrives after its frame slots were emptied is absorbed without reporting anything as presented.
+- When a page flip completes but its queued successor fails to submit, the frame that did reach the screen is reported as presented. Its updates no longer wait for the 1 s deadline.
+- An output reporting a zero refresh rate no longer skips presentation feedback or stops repainting; it repaints at a 60 Hz fallback.
+
 ## 0.9.0 — 2026-11-28
 
 ### Added
