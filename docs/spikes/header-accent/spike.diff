@@ -1,0 +1,56 @@
+diff --git a/crates/crucible-compositor/src/header/render.rs b/crates/crucible-compositor/src/header/render.rs
+index f01bc3f..98408a2 100644
+--- a/crates/crucible-compositor/src/header/render.rs
++++ b/crates/crucible-compositor/src/header/render.rs
+@@ -16,6 +16,10 @@ use crate::{
+ /// Builds the strip's render elements (front-to-back: labels, then highlight and background
+ /// solids) for one output's `layout`, positioned in the output's frame at
+ /// `origin`. Without a loaded font only the backgrounds and highlight are produced.
++thread_local! {
++    static SPIKE_BOLD: std::cell::RefCell<Option<TextRenderer>> = const { std::cell::RefCell::new(None) };
++}
++
+ pub fn build_header_elements<R>(
+     layout: &HeaderLayout,
+     origin: (i32, i32),
+@@ -40,17 +44,37 @@ where
+     for seg in &l.segments {
+         let active = seg.index == l.active;
+         let seg_rect = map.rect(to_origin(seg.rect));
+-        if active {
++        // SPIKE (header accent): CDE_SPIKE_HEADER=text|text-bold draws the active label in the
++        // highlight colour with no background block; text-bold also uses CDE_SPIKE_BOLD_FONT.
++        let spike = std::env::var("CDE_SPIKE_HEADER").unwrap_or_default();
++        let as_text = spike == "text" || spike == "text-bold";
++        if active && !as_text {
+             solids.push(solid(seg_rect, l.colors.highlight));
+         }
+-        let rgba = if active {
++        let rgba = if active && as_text {
++            let h = l.colors.highlight;
++            [(h[0] * 255.0) as u8, (h[1] * 255.0) as u8, (h[2] * 255.0) as u8, 255]
++        } else if active {
+             l.colors.label_active
+         } else {
+             l.colors.label
+         };
+         let loc =
+             Point::<f64, Physical>::from((f64::from(seg_rect.loc.x + pad_x), f64::from(text_y)));
+-        if let Some(el) = text.element(renderer, loc, &l.names[seg.index], size, rgba, scale) {
++        let el = if active && spike == "text-bold" {
++            SPIKE_BOLD.with(|b| {
++                let mut b = b.borrow_mut();
++                let r = b.get_or_insert_with(|| {
++                    let fam = std::env::var("CDE_SPIKE_BOLD_FONT")
++                        .unwrap_or_else(|_| "DejaVu Sans Mono:bold".into());
++                    TextRenderer::load(None, &fam)
++                });
++                r.element(renderer, loc, &l.names[seg.index], size, rgba, scale)
++            })
++        } else {
++            text.element(renderer, loc, &l.names[seg.index], size, rgba, scale)
++        };
++        if let Some(el) = el {
+             labels.push(CustomRenderElements::Text(el));
+         }
+     }
