@@ -4,6 +4,12 @@ All notable changes to Crucible Dev Env are recorded here, in the [Keep a Change
 
 CDE uses pre-1.0 semantic versioning: a breaking change to the config, `session.kdl` or the IPC protocol bumps the minor version; anything else bumps the patch.
 
+## 0.9.5 — 2026-12-12
+
+### Security
+
+- anyhow 1.0.102 → 1.0.105 (RUSTSEC-2026-0190), memmap2 0.9.10 → 0.9.12 (RUSTSEC-2026-0186), rustix 1.1.4 → 1.1.6 (RUSTSEC-2026-0486); no behaviour change.
+
 ## 0.9.4 — 2026-12-11
 
 ### Security
