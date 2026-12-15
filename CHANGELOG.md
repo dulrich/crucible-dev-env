@@ -6,6 +6,10 @@ CDE uses pre-1.0 semantic versioning: a breaking change to the config, `session.
 
 ## Unreleased
 
+### Added
+
+- A monitor input switch over DDC/CI: `output "<connector>" { inputs "dp" "hdmi1" method="lg" }` declares the cycle and the new `cycle-input <connector>` action (bindable, no default chord; `crucible msg exec cycle-input DP-5`) writes the next input in-process over `/dev/i2c-N`, without `ddcutil`. The host needs ddcutil's udev rule for access. `method` is `mccs` (default) or `lg`.
+
 ### Fixed
 
 - A monitor that is replugged or power-cycled gets its workspaces back. When an output reconnects, the workspaces it held at disconnect that are still parked on another output return in their order and the one it showed is shown again, and its empty startup workspace is dropped. Workspaces that became the active workspace on another output meanwhile stay where they are being used, and the focused output, the focused pane and the other outputs' active workspaces do not change. The memory is for the running session only.

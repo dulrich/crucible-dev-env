@@ -189,6 +189,10 @@ pub enum Action {
     /// order (wraparound; `Super+Ctrl+]` = `1` / `Super+Ctrl+[` = `-1`) or to the neighbouring output in
     /// a direction (no wrap; `Super+<arrow>`). A no-op with nothing to move to.
     MoveWorkspaceToOutput(OutputStep),
+    /// Advance the named connector's configured `inputs` cycle and write the next input over
+    /// DDC/CI (`cycle-input <connector>`). Refused when the connector has no `inputs`. Unbound by
+    /// default. The connector is one whitespace-free word.
+    CycleInput(String),
 
     /// Open the fuzzy workspace picker. `Super+P`.
     OpenPicker,
@@ -290,6 +294,7 @@ impl std::fmt::Display for Action {
             Self::Slot(n) => write!(f, "slot {n}"),
             Self::PinSlot(n) => write!(f, "pin-slot {n}"),
             Self::NightLight(arg) => write!(f, "night-light {arg}"),
+            Self::CycleInput(connector) => write!(f, "cycle-input {connector}"),
             Self::MoveWorkspaceToOutput(OutputStep::Delta(n)) => {
                 write!(f, "move-workspace-to-output {n}")
             }
@@ -365,7 +370,7 @@ impl Action {
             | Self::MoveWindowToWorkspace(_)
             | Self::Slot(_)
             | Self::PinSlot(_) => Area::Workspaces,
-            Self::MoveWorkspaceToOutput(_) => Area::Outputs,
+            Self::MoveWorkspaceToOutput(_) | Self::CycleInput(_) => Area::Outputs,
             Self::Run(_) | Self::RunInTerminal(_) | Self::RunOn { .. } => Area::LaunchAndOverlays,
             Self::SetLayout(_) | Self::NightLight(_) | Self::VtSwitch(_) => Area::SessionAndSystem,
             // Every nullary verb returned from `NULLARY` above.
@@ -523,6 +528,10 @@ impl FromStr for Action {
             }
             "slot" => unary(Self::Slot(slot_index(words.get(1))?)),
             "pin-slot" => unary(Self::PinSlot(slot_index(words.get(1))?)),
+            "cycle-input" => match words.get(1) {
+                Some(connector) => unary(Self::CycleInput((*connector).to_string())),
+                None => Err(bad("expected a connector name".into())),
+            },
             "night-light" => unary(Self::NightLight(night_light_arg(words.get(1))?)),
             other => Err(bad(format!("unknown action `{other}`"))),
         }
@@ -566,6 +575,7 @@ mod tests {
             | Action::PinSlot(_)
             | Action::NightLight(_)
             | Action::MoveWorkspaceToOutput(_)
+            | Action::CycleInput(_)
             | Action::VtSwitch(_) => true,
             Action::Quit
             | Action::ClosePane
@@ -617,6 +627,7 @@ mod tests {
             Action::NightLight(NightLightArg::Toggle),
             Action::MoveWorkspaceToOutput(OutputStep::Delta(-2)),
             Action::MoveWorkspaceToOutput(OutputStep::Dir(Direction::Left)),
+            Action::CycleInput("DP-5".into()),
             Action::VtSwitch(3),
         ]);
         all
@@ -716,6 +727,16 @@ mod tests {
     }
 
     #[test]
+    fn cycle_input_round_trips_and_needs_exactly_one_connector() {
+        let action = Action::CycleInput("DP-5".into());
+        assert_eq!("cycle-input DP-5".parse::<Action>().unwrap(), action);
+        assert_eq!(action.to_string(), "cycle-input DP-5");
+        for bad in ["cycle-input", "cycle-input DP-5 HDMI-A-2"] {
+            assert!(bad.parse::<Action>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn areas_cover_one_representative_per_area_in_a_stable_order() {
         let reps = [
             (Action::Split(Direction::Right), Area::PanesAndWindows),
@@ -726,6 +747,7 @@ mod tests {
                 Action::MoveWorkspaceToOutput(OutputStep::Delta(1)),
                 Area::Outputs,
             ),
+            (Action::CycleInput("DP-5".into()), Area::Outputs),
             (Action::OpenSettings, Area::LaunchAndOverlays),
             (Action::Lock, Area::SessionAndSystem),
             (

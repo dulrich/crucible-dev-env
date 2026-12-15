@@ -60,6 +60,9 @@ pub mod dmabuf;
 /// Night light: scheduled colour temperature as a per-CRTC gamma ramp (pure model first).
 pub mod night_light;
 
+/// DDC/CI monitor input switching (`cycle-input`); see [`ddc`].
+pub mod ddc;
+
 /// The compositor-drawn pointer cursor (the single cursor owner).
 pub mod cursor;
 

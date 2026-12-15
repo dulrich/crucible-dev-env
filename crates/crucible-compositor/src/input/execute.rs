@@ -190,6 +190,12 @@ impl<B: Backend + 'static> CrucibleState<B> {
             Action::OpenSettings => self.open_settings(),
             Action::Lock => self.spawn_locker(),
             Action::NightLight(arg) => self.night_light_verb(arg),
+            Action::CycleInput(connector) => {
+                if let Err(reason) = self.cycle_input(&connector) {
+                    warn!(connector, reason, "cycle-input refused");
+                    return Err(ActionError::Refused(reason));
+                }
+            }
             Action::Screenshot => {
                 if let Err(reason) = self.screenshot_focused_output() {
                     warn!(reason, "screenshot not taken");
@@ -382,11 +388,76 @@ fn apply_model_action(world: &mut World, action: &Action) -> Option<Result<(), L
         | Action::SetLayout(_)
         | Action::Lock
         | Action::NightLight(_)
+        | Action::CycleInput(_)
         | Action::Screenshot
         | Action::Snip
         | Action::VtSwitch(_) => return None,
     }
     Some(Ok(()))
+}
+
+impl<B: Backend + 'static> CrucibleState<B> {
+    /// `cycle-input <connector>`: accepts the press (the IPC `ok` means accepted, not switched) and
+    /// writes the next configured input on a short-lived thread. The index commits on the event
+    /// loop when the write succeeds ([`crate::ddc::InputCycles::finish`]); the thread never
+    /// touches state.
+    ///
+    /// # Errors
+    /// The refusal reason: no `inputs` for the connector, a write already in flight, or the worker
+    /// thread or its completion channel could not be started.
+    fn cycle_input(&mut self, connector: &str) -> Result<(), String> {
+        use smithay::reexports::calloop::channel::{Event, channel};
+        let inputs = self
+            .config
+            .outputs
+            .get(connector)
+            .and_then(|o| o.inputs.as_ref());
+        let press = self
+            .input_cycles
+            .begin(connector, inputs)
+            .map_err(|e| format!("{e} ({connector})"))?;
+        let (tx, rx) = channel::<Result<std::path::PathBuf, crate::ddc::DdcError>>();
+        let name = connector.to_string();
+        let packet = press.packet;
+        let spawned = std::thread::Builder::new()
+            .name("ddc-input".into())
+            .spawn(move || {
+                let result = crate::ddc::switch_input(
+                    std::path::Path::new("/sys/class/drm"),
+                    &name,
+                    &packet,
+                );
+                // A send error means the compositor is shutting down.
+                let _ = tx.send(result);
+            });
+        let (connector, epoch, target, label) =
+            (connector.to_string(), press.epoch, press.target, press.name);
+        if let Err(err) = spawned {
+            self.input_cycles.finish(&connector, epoch, target, false);
+            return Err(format!("cannot start the DDC writer thread: {err}"));
+        }
+        let (done, handle_connector) = (connector.clone(), connector.clone());
+        let inserted = self.handle.insert_source(rx, move |event, (), state| {
+            let Event::Msg(result) = event else {
+                // `Event::Closed` follows the worker's exit; calloop removes the source then.
+                return;
+            };
+            let ok = result.is_ok();
+            match &result {
+                Ok(dev) => info!(connector = %done, input = %label, dev = %dev.display(), "monitor input switched"),
+                Err(err) => warn!(connector = %done, input = %label, %err, "monitor input switch failed"),
+            }
+            state.input_cycles.finish(&done, epoch, target, ok);
+        });
+        if let Err(err) = inserted {
+            // The worker's result is lost; free the connector (the index stays).
+            self.input_cycles
+                .finish(&handle_connector, epoch, target, false);
+            return Err(format!("cannot register the DDC completion channel: {err}"));
+        }
+        info!(connector, "cycle-input accepted");
+        Ok(())
+    }
 }
 
 /// Moves the focused window `delta` workspaces from the active one on the focused output

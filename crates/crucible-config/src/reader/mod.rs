@@ -108,7 +108,7 @@ impl<'a> NodeReader<'a> {
     // ---- arguments ----------------------------------------------------------------------
 
     /// The node's positional arguments with their locations.
-    fn args(&self) -> Vec<(&'a KdlValue, Location)> {
+    pub(crate) fn args(&self) -> Vec<(&'a KdlValue, Location)> {
         self.node
             .entries()
             .iter()
