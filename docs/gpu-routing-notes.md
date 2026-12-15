@@ -1,6 +1,6 @@
 # GPU routing: iGPU for the desktop, dGPU for heavy work (notes, 2026-11-13; updated 2026-11-24)
 
-Status: **manual setup live on host-a (2026-11-24)**: the monitors are on the iGPU and the desktop renders there, by cable move plus two environment variables, with no CDE code change. The "auto-magic" per-class routing and the GPU mode below stay deferred until there is a need. This note first expanded a short "auto-magic iGPU/GPU split routing" wish so a spike would start from facts, not prose.
+Status: **manual setup live on host-a (2026-11-24); BIOS primary display on the iGPU since 2026-12-14** (see "Update 2026-12-15" below): the monitors are on the iGPU and the desktop renders there, by cable move plus two environment variables, with no CDE code change. The "auto-magic" per-class routing and the GPU mode below stay deferred until there is a need. This note first expanded a short "auto-magic iGPU/GPU split routing" wish so a spike would start from facts, not prose.
 
 ## Goal
 
@@ -19,6 +19,12 @@ When the discrete GPU is wanted for inference (llama-server and similar), the de
 - **Measured after the switch** (DRM fdinfo, 2026-11-24): on the dGPU, crucible holds 14 MiB (CDE opens a small renderer on every GPU, for dGPU hotplug and cross-GPU import; not worth a code change), and Xwayland, Firefox and cvault-editor hold nothing. On the iGPU: crucible 339 MiB VRAM + 205 MiB GTT, cvault-editor 8 MiB VRAM + 168 MiB GTT, Xwayland 8 MiB, Firefox about 24 MiB. The desktop's dGPU footprint dropped from about 0.9 GiB to 14 MiB. The user moved Firefox to hardware WebRender on the iGPU the same evening. Its earlier forced software WebRender (`gfx.webrender.software`, deliberate on 2026-11-13) is the setting to check in `about:support` → Graphics → Compositing.
 - **Gotcha: the text console goes blind.** fbcon attaches to the boot VGA framebuffer (`fbcon: amdgpudrmfb (fb0) is primary device`, fb0 = 03:00.0), so with no monitor on the dGPU every text tty draws to a screen that is not connected, and recovery after the restart was a blind login on tty2. The fix is to set the iGPU as the primary display in the BIOS, which makes 12:00.0 the boot VGA. `CDE_DRM_DEVICE` then becomes redundant but harmless. A weaker fallback is `fbcon=map:1` on the kernel command line, which leaves the firmware and GRUB blind. Pending: INITIATIVE `# Blocked on User`.
 - **Inference:** the `inference-engine-llama` container gets all of `/dev/dri`. llama.cpp's Vulkan backend skips integrated GPUs today and only opens a 12 KiB probe on the iGPU, but passing only the 03:00.0 nodes (or setting `GGML_VK_VISIBLE_DEVICES`) would pin it. Optional.
+
+## Update 2026-12-15: iGPU is the boot GPU
+
+- Verified: `boot_vga=1` on 12:00.0 (0 on 03:00.0), `fbcon: amdgpudrmfb (fb0) is primary device` with fb0 on 12:00.0, and CDE logs `Using renderD129 as primary gpu`. The blind-console gotcha is fixed, and `CDE_DRM_DEVICE` in `profile.sh` is redundant (harmless; it still pins the node if the BIOS setting is ever reset).
+- **New default for Vulkan:** Mesa's device-select layer now puts the iGPU first (`vulkaninfo --summary`: GPU0 RAPHAEL_MENDOCINO, GPU1 GFX1201; `DRI_PRIME=1` swaps them). Apps that take the first device, and GL clients that follow the compositor's dmabuf main device, now land on the iGPU with no setup. Engines that prefer a discrete device (DXVK sorts discrete first; Godot prefers discrete) still pick the dGPU. Anything else meant for the dGPU needs `DRI_PRIME=1`. No Steam launch option sets it today.
+- So the remaining "setup" is per app, not per machine: `WGPU_POWER_PREF=low` for wgpu apps that ask for high performance, and `DRI_PRIME=1` for dGPU-bound apps that take the first device. That per-app list is what the per-class routing below would own.
 
 ## Measured on host-a before the switch (2026-11-13)
 
