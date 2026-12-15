@@ -4,6 +4,12 @@ All notable changes to Crucible Dev Env are recorded here, in the [Keep a Change
 
 CDE uses pre-1.0 semantic versioning: a breaking change to the config, `session.kdl` or the IPC protocol bumps the minor version; anything else bumps the patch.
 
+## Unreleased
+
+### Fixed
+
+- A monitor that is replugged or power-cycled gets its workspaces back. When an output reconnects, the workspaces it held at disconnect that are still parked on another output return in their order and the one it showed is shown again, and its empty startup workspace is dropped. Workspaces that became the active workspace on another output meanwhile stay where they are being used, and the focused output, the focused pane and the other outputs' active workspaces do not change. The memory is for the running session only.
+
 ## 0.9.5 — 2026-12-12
 
 ### Security

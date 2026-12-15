@@ -96,6 +96,30 @@ pub struct LayoutState<E = WindowElement> {
     by_id: HashMap<WindowId, Bound<E>>,
     /// Unmanaged (override-redirect) payloads, outside the model.
     unmanaged: Vec<E>,
+    /// What each disconnected connector held, keyed by connector name; consumed when a model
+    /// output is freshly allocated for the same connector ([`Self::bind_output_as`]).
+    parked: HashMap<String, Park>,
+}
+
+/// The workspaces a connector's output held when it disconnected, in stack order, and which one
+/// it showed (`None` when that one was claimed by another connector's entry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Park {
+    workspaces: Vec<WorkspaceId>,
+    active: Option<WorkspaceId>,
+}
+
+/// The outcome of [`LayoutState::bind_output_as`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputBinding {
+    /// The model output backing the compositor output.
+    pub id: OutputId,
+    /// The parked workspaces returned onto `id`, in order (empty unless `id` was freshly
+    /// allocated and the connector had a park entry).
+    pub returned: Vec<WorkspaceId>,
+    /// Whether the freshly allocated, still-empty seed workspace was removed because workspaces
+    /// returned.
+    pub seed_removed: bool,
 }
 
 impl<E: Payload> LayoutState<E> {
@@ -107,6 +131,7 @@ impl<E: Payload> LayoutState<E> {
             world: World::new(seed),
             by_id: HashMap::new(),
             unmanaged: Vec::new(),
+            parked: HashMap::new(),
         }
     }
 
@@ -254,7 +279,55 @@ impl<E: Payload> LayoutState<E> {
         rect: Rect,
         saved: &HashSet<String>,
     ) -> OutputId {
+        self.bind_inner(bound, rect, saved).0
+    }
+
+    /// [`Self::bind_output`] for the compositor output of `connector`, with the reconnect return.
+    ///
+    /// When the model output was **freshly allocated** and `connector` has a park entry (see
+    /// [`Self::release_output_as`]), the entry is consumed and its still-eligible workspaces
+    /// move onto the new output ([`World::return_parked`]); the seed is then removed if it holds
+    /// no windows, here and now, so neither a projection nor a session capture can see it. Adopting
+    /// the retained unbound output returns and removes nothing. The focused output and every other
+    /// output's active workspace are unchanged.
+    pub fn bind_output_as(
+        &mut self,
+        connector: &str,
+        bound: &HashSet<OutputId>,
+        rect: Rect,
+        saved: &HashSet<String>,
+    ) -> OutputBinding {
+        let (id, fresh) = self.bind_inner(bound, rect, saved);
+        let mut binding = OutputBinding {
+            id,
+            returned: Vec::new(),
+            seed_removed: false,
+        };
+        if !fresh {
+            return binding;
+        }
+        let Some(park) = self.parked.remove(connector) else {
+            return binding;
+        };
+        let seed = self.world.output(id).map(|o| o.active_workspace());
+        binding.returned = self.world.return_parked(&park.workspaces, park.active, id);
+        if let Some(seed) = seed.filter(|_| !binding.returned.is_empty()) {
+            if self.workspace_is_empty(seed) && self.release_workspace(seed).is_ok() {
+                binding.seed_removed = true;
+            }
+        }
+        binding
+    }
+
+    /// Adopt-or-allocate; the flag is whether a fresh model output was allocated.
+    fn bind_inner(
+        &mut self,
+        bound: &HashSet<OutputId>,
+        rect: Rect,
+        saved: &HashSet<String>,
+    ) -> (OutputId, bool) {
         let unbound = self.world.output_ids().find(|id| !bound.contains(id));
+        let fresh = unbound.is_none();
         let id = unbound.unwrap_or_else(|| {
             let seed = new_workspace_name(&self.world, saved);
             self.world
@@ -264,7 +337,16 @@ impl<E: Payload> LayoutState<E> {
         self.world
             .set_output_rect(id, rect)
             .expect("output was just found or allocated in this model");
-        id
+        (id, fresh)
+    }
+
+    /// Whether workspace `ws` holds no windows in any pane.
+    fn workspace_is_empty(&self, ws: WorkspaceId) -> bool {
+        self.world.workspace(ws).is_some_and(|w| {
+            w.panes()
+                .into_iter()
+                .all(|p| self.world.pane(p).is_none_or(|p| p.windows().is_empty()))
+        })
     }
 
     /// Writes `rect` onto model output `id`.
@@ -282,6 +364,35 @@ impl<E: Payload> LayoutState<E> {
     /// [`LayoutError::LastOutput`] and changes nothing. See [`World::remove_output`].
     pub fn release_output(&mut self, id: OutputId) -> Result<(), LayoutError> {
         self.world.remove_output(id)
+    }
+
+    /// [`Self::release_output`] for the output of `connector`, recording a park entry on success:
+    /// the released stack's workspaces in order and its active one, minus any workspace another
+    /// connector's entry already claims (one outstanding claim per workspace). A later release
+    /// of the same connector replaces its entry. A refused release records nothing.
+    pub fn release_output_as(&mut self, id: OutputId, connector: &str) -> Result<(), LayoutError> {
+        let held = self
+            .world
+            .output(id)
+            .map(|o| (o.workspaces().to_vec(), o.active_workspace()));
+        self.release_output(id)?;
+        if let Some((workspaces, active)) = held {
+            let claimed = |ws: &WorkspaceId| {
+                self.parked
+                    .iter()
+                    .any(|(name, p)| name != connector && p.workspaces.contains(ws))
+            };
+            let workspaces: Vec<WorkspaceId> =
+                workspaces.into_iter().filter(|w| !claimed(w)).collect();
+            if workspaces.is_empty() {
+                self.parked.remove(connector);
+            } else {
+                let active = Some(active).filter(|a| workspaces.contains(a));
+                self.parked
+                    .insert(connector.to_string(), Park { workspaces, active });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -673,5 +784,156 @@ mod tests {
         assert_eq!(layout.world.focused_output(), first);
         assert!(layout.world.window(id).is_some(), "migrated, not closed");
         assert_eq!(layout.managed_count(), 1);
+    }
+
+    // ---- reconnect return --------------------------------------------------------------------
+
+    /// Two bound outputs "A" and "B" (B focused while two more workspaces open on it), B then
+    /// released as "B": A holds [1, s, x, y]. Returns `(layout, a, [s, x, y])`.
+    fn parked_pair() -> (LayoutState<TestElement>, OutputId, [WorkspaceId; 3]) {
+        let mut layout = state();
+        let a = layout
+            .bind_output_as("A", &HashSet::new(), R1, &HashSet::new())
+            .id;
+        let b = layout
+            .bind_output_as("B", &HashSet::from([a]), R2, &HashSet::new())
+            .id;
+        layout.world.set_focused_output(b).unwrap();
+        let s = layout.world.active_workspace_id();
+        let x = layout.world.new_workspace("x").unwrap();
+        let y = layout.world.new_workspace("y").unwrap();
+        layout.release_output_as(b, "B").unwrap();
+        (layout, a, [s, x, y])
+    }
+
+    #[test]
+    fn a_reconnect_returns_the_parked_workspaces_and_drops_the_empty_seed() {
+        let (mut layout, a, [s, x, y]) = parked_pair();
+        let active_a = layout.world.output(a).unwrap().active_workspace();
+
+        let binding = layout.bind_output_as("B", &HashSet::from([a]), R2, &HashSet::new());
+
+        assert_eq!(binding.returned, vec![s, x, y]);
+        assert!(binding.seed_removed);
+        let o = layout.world.output(binding.id).unwrap();
+        assert_eq!(o.workspaces(), [s, x, y], "parked order; no seed left");
+        assert_eq!(o.active_workspace(), y, "the formerly active one is shown");
+        // E1: the removed seed (named "3": "1", "2" were live) is in no output's stack and not in
+        // the model, so a session capture (which lists live workspaces) cannot see it.
+        let listed: usize = layout
+            .world
+            .outputs()
+            .map(|(_, o)| o.workspaces().len())
+            .sum();
+        assert_eq!(listed, 4, "A's one plus the three returned");
+        assert!(
+            layout.world.workspace_by_name("3").is_none(),
+            "seed is not live"
+        );
+        // Nothing visible elsewhere changed.
+        assert_eq!(layout.world.output(a).unwrap().active_workspace(), active_a);
+        assert_eq!(layout.world.focused_output(), a);
+        layout.world.check_invariants();
+    }
+
+    #[test]
+    fn a_reconnect_with_no_entry_behaves_as_before() {
+        let (mut layout, a, _) = parked_pair();
+        let binding = layout.bind_output_as("C", &HashSet::from([a]), R2, &HashSet::new());
+        assert!(binding.returned.is_empty());
+        assert!(!binding.seed_removed);
+        assert_eq!(
+            layout.world.output(binding.id).unwrap().workspaces().len(),
+            1
+        );
+    }
+
+    #[test]
+    fn only_a_workspace_without_windows_counts_as_empty() {
+        // The seed is always empty at bind time, so the removal's emptiness guard is defensive:
+        // it must still tell an occupied workspace from an empty one.
+        let mut layout = state();
+        let ws = layout.world.active_workspace_id();
+        assert!(layout.workspace_is_empty(ws));
+        layout.open_managed(TestElement::new(1), app());
+        assert!(!layout.workspace_is_empty(ws));
+    }
+
+    #[test]
+    fn re_adopting_the_retained_output_returns_and_removes_nothing() {
+        let mut layout = state();
+        let only = layout
+            .bind_output_as("A", &HashSet::new(), R1, &HashSet::new())
+            .id;
+        // Every output went down: the last model output is retained, unbound, and refused release.
+        assert_eq!(
+            layout.release_output_as(only, "A"),
+            Err(LayoutError::LastOutput)
+        );
+        let before = layout.world.clone();
+        let binding = layout.bind_output_as("A", &HashSet::new(), R1, &HashSet::new());
+        assert_eq!(binding.id, only);
+        assert!(binding.returned.is_empty() && !binding.seed_removed);
+        assert_eq!(layout.world, before);
+    }
+
+    #[test]
+    fn overlapping_disconnects_leave_one_claim_per_workspace() {
+        // A parks onto B, B parks onto C; A returns; then B returns without pulling A's.
+        let mut layout = state();
+        let a = layout
+            .bind_output_as("A", &HashSet::new(), R1, &HashSet::new())
+            .id;
+        let b = layout
+            .bind_output_as("B", &HashSet::from([a]), R2, &HashSet::new())
+            .id;
+        let c = layout
+            .bind_output_as("C", &HashSet::from([a, b]), R2, &HashSet::new())
+            .id;
+        let on = |l: &LayoutState<TestElement>, o: OutputId| {
+            l.world.output(o).unwrap().workspaces().to_vec()
+        };
+        let a_ws = on(&layout, a);
+        let b_ws = on(&layout, b);
+        layout.world.set_focused_output(b).unwrap();
+        layout.release_output_as(a, "A").unwrap();
+        layout.release_output_as(b, "B").unwrap();
+        assert_eq!(
+            layout.parked["B"].workspaces, b_ws,
+            "B's entry excludes A's"
+        );
+        assert_eq!(layout.parked["A"].workspaces, a_ws);
+
+        let ids = HashSet::from([c]);
+        let a_back = layout.bind_output_as("A", &ids, R1, &HashSet::new());
+        assert_eq!(a_back.returned, a_ws);
+        // A seed workspace was not eligible (it is its output's active); A's returned ones are
+        // never claimed by B.
+        let b_back =
+            layout.bind_output_as("B", &HashSet::from([c, a_back.id]), R2, &HashSet::new());
+        for ws in &a_ws {
+            assert!(
+                !b_back.returned.contains(ws),
+                "B must not pull A's workspaces"
+            );
+        }
+        layout.world.check_invariants();
+    }
+
+    #[test]
+    fn a_second_disconnect_replaces_the_entry() {
+        let (mut layout, a, [s, x, y]) = parked_pair();
+        let b2 = layout
+            .bind_inner(&HashSet::from([a]), R2, &HashSet::new())
+            .0;
+        layout.world.set_focused_output(b2).unwrap();
+        let z = layout.world.new_workspace("z").unwrap();
+        layout.world.set_focused_output(a).unwrap();
+        // The first entry for "B" claims s, x, y; the new release of "B" can only add its own.
+        layout.release_output_as(b2, "B").unwrap();
+        let entry = &layout.parked["B"];
+        assert!(entry.workspaces.contains(&z));
+        assert!(!entry.workspaces.contains(&s) && !entry.workspaces.contains(&x));
+        let _ = y;
     }
 }

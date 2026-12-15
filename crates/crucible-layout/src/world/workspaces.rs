@@ -311,7 +311,7 @@ impl World {
     }
 
     /// Removes `ws` from `output`'s stack, fixing `active` (caller guarantees ≥2 workspaces).
-    fn detach_workspace(&mut self, output: OutputId, ws: WorkspaceId) {
+    pub(super) fn detach_workspace(&mut self, output: OutputId, ws: WorkspaceId) {
         let o = self.outputs.get_mut(&output).expect("owner");
         let removed = o.stack.remove_item(&ws);
         debug_assert!(removed, "owned");

@@ -75,6 +75,53 @@ impl World {
         Ok(())
     }
 
+    /// Moves the parked workspaces `parked` (in order) onto output `dest`, returning the ids that
+    /// moved, in order.
+    ///
+    /// A parked workspace moves only when it is still live, sits on another output, is **not** that
+    /// output's active workspace, and is not that output's last workspace (checked as the moves
+    /// happen). Moved workspaces are appended to `dest`'s stack in parked order. When at least one
+    /// moved, `dest` shows `active` if it moved, else the first moved workspace. Nothing else
+    /// changes: the focused output (and so the focused pane) and every other output's active
+    /// workspace stay as they were, unlike [`World::move_workspace_to_output`]. Windows are never
+    /// closed or lost.
+    pub fn return_parked(
+        &mut self,
+        parked: &[WorkspaceId],
+        active: Option<WorkspaceId>,
+        dest: OutputId,
+    ) -> Vec<WorkspaceId> {
+        if !self.outputs.contains_key(&dest) {
+            return Vec::new();
+        }
+        let mut moved = Vec::new();
+        for &ws in parked {
+            let Ok(source) = self.output_of_workspace(ws) else {
+                continue;
+            };
+            let src = &self.outputs[&source];
+            if source == dest || src.active_workspace() == ws || src.workspaces().len() <= 1 {
+                continue;
+            }
+            self.detach_workspace(source, ws);
+            self.outputs.get_mut(&dest).expect("checked").stack.push(ws);
+            moved.push(ws);
+        }
+        let shown = active
+            .filter(|a| moved.contains(a))
+            .or(moved.first().copied());
+        if let Some(shown) = shown {
+            let found = self
+                .outputs
+                .get_mut(&dest)
+                .expect("checked")
+                .stack
+                .focus_item(&shown);
+            debug_assert!(found, "dest holds the returned workspace");
+        }
+        moved
+    }
+
     /// Sets the stored pixel geometry of `id`. Errors if the output is unknown.
     pub fn set_output_rect(&mut self, id: OutputId, rect: Rect) -> Result<(), LayoutError> {
         let output = self
@@ -197,6 +244,101 @@ mod tests {
         );
         assert_eq!(w, before, "a refused add_output mutates nothing");
         w.check_invariants();
+    }
+
+    /// Output A ("1") plus a second output holding [s, x, y] (y active) that was then removed, so
+    /// A's stack is [1, s, x, y] with "1" active; returns `(world, [s, x, y], new output)`.
+    fn parked_world() -> (World, [WorkspaceId; 3], OutputId) {
+        let mut w = World::new("1");
+        let b = w.add_output(Rect::new(10, 0, 10, 10), "s").unwrap();
+        w.set_focused_output(b).unwrap();
+        let s = w.active_workspace_id();
+        let x = w.new_workspace("x").unwrap();
+        let y = w.new_workspace("y").unwrap();
+        w.remove_output(b).unwrap();
+        let dest = w.add_output(Rect::new(10, 0, 10, 10), "seed").unwrap();
+        (w, [s, x, y], dest)
+    }
+
+    fn names(w: &World, o: OutputId) -> Vec<String> {
+        w.output(o)
+            .unwrap()
+            .workspaces()
+            .iter()
+            .map(|ws| w.workspace(*ws).unwrap().name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn return_parked_moves_in_order_and_shows_the_parked_active() {
+        let (mut w, [s, x, y], dest) = parked_world();
+        let moved = w.return_parked(&[s, x, y], Some(x), dest);
+        assert_eq!(moved, vec![s, x, y]);
+        assert_eq!(names(&w, dest), ["seed", "s", "x", "y"]);
+        assert_eq!(w.output(dest).unwrap().active_workspace(), x);
+        w.check_invariants();
+    }
+
+    #[test]
+    fn return_parked_shows_the_first_returned_when_the_active_did_not_return() {
+        let (mut w, [s, x, y], dest) = parked_world();
+        // x is shown on the survivor now, so it stays; y was the parked active but is absent.
+        w.switch_workspace(x).unwrap();
+        let moved = w.return_parked(&[s, x, y], Some(x), dest);
+        assert_eq!(moved, vec![s, y]);
+        assert_eq!(w.output(dest).unwrap().active_workspace(), s);
+    }
+
+    #[test]
+    fn return_parked_leaves_a_workspace_active_on_its_output() {
+        let (mut w, [s, x, y], dest) = parked_world();
+        w.switch_workspace(s).unwrap();
+        let moved = w.return_parked(&[s, x, y], Some(y), dest);
+        assert_eq!(moved, vec![x, y]);
+        let src = w.output_of_workspace(s).unwrap();
+        assert_eq!(w.output(src).unwrap().active_workspace(), s);
+    }
+
+    #[test]
+    fn return_parked_never_empties_the_source_output() {
+        let mut w = World::new("1");
+        let a = w.focused_output();
+        let dest = w.add_output(Rect::new(10, 0, 10, 10), "seed").unwrap();
+        let only = w.active_workspace_id();
+        assert!(w.return_parked(&[only], Some(only), dest).is_empty());
+        assert_eq!(w.output(a).unwrap().workspaces(), [only]);
+        // And a source reduced to its last workspace mid-return stops giving them up.
+        let (mut w, [s, x, y], dest) = parked_world();
+        let a = w.output_of_workspace(s).unwrap();
+        assert!(w.output(a).unwrap().workspaces().len() > 1);
+        w.return_parked(&[s, x, y], None, dest);
+        assert_eq!(w.output(a).unwrap().workspaces().len(), 1);
+        w.check_invariants();
+    }
+
+    #[test]
+    fn return_parked_changes_neither_the_focused_output_nor_other_actives() {
+        let (mut w, [s, x, y], dest) = parked_world();
+        let a = w.focused_output();
+        let before_active = w.output(a).unwrap().active_workspace();
+        let before_pane = w.focused_pane_id();
+        w.return_parked(&[s, x, y], Some(y), dest);
+        assert_eq!(w.focused_output(), a);
+        assert_eq!(w.output(a).unwrap().active_workspace(), before_active);
+        assert_eq!(w.focused_pane_id(), before_pane);
+    }
+
+    #[test]
+    fn return_parked_ignores_dead_ids_and_an_unknown_destination() {
+        let (mut w, [s, x, y], dest) = parked_world();
+        let before = w.clone();
+        assert!(
+            w.return_parked(&[s], None, OutputId::from_raw(u64::MAX))
+                .is_empty()
+        );
+        assert_eq!(w, before);
+        let gone = w.remove_workspace(x).map(|_| x).unwrap();
+        assert_eq!(w.return_parked(&[gone, y], None, dest), vec![y]);
     }
 
     #[test]

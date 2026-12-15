@@ -90,11 +90,25 @@ impl<B: Backend + 'static> CrucibleState<B> {
         let bound: HashSet<OutputId> = self.space.outputs().filter_map(model_output_id).collect();
         // A freshly allocated output's seed is named off the saved names so it never shadows one.
         let saved = self.persist.saved_names();
-        let model_id = self.layout.bind_output(&bound, rect, &saved);
+        // A reconnecting connector gets back the workspaces it held (and loses an unused seed)
+        // in the model, before the projection runs. The projection is applied with the hover
+        // absorbed so the return never refocuses under the pointer.
+        let binding = self
+            .layout
+            .bind_output_as(&output.name(), &bound, rect, &saved);
+        let model_id = binding.id;
         set_model_output_id(output, model_id);
         self.header
             .seed(model_id, &output.name(), self.config.header.start);
-        self.apply_layout();
+        if !binding.returned.is_empty() {
+            info!(
+                output = %output.name(),
+                returned = binding.returned.len(),
+                seed_removed = binding.seed_removed,
+                "returned parked workspaces to the reconnected output"
+            );
+        }
+        self.with_hover_absorbed(Self::apply_layout);
         Some(model_id)
     }
 
@@ -151,7 +165,7 @@ impl<B: Backend + 'static> CrucibleState<B> {
             debug!("unregister_output for an unbound output; ignoring");
             return;
         };
-        match self.layout.release_output(model_id) {
+        match self.layout.release_output_as(model_id, &output.name()) {
             Ok(()) => {
                 self.header.set_visible(model_id, false);
                 self.apply_layout();

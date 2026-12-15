@@ -152,7 +152,7 @@ impl CrucibleState<UdevData> {
         self.register_output(&output);
         // Strip outputs the new output displaced move now (a positioned output returning pushes
         // an unpositioned neighbour along the strip).
-        super::apply_survivor_reflow(self, &connect);
+        self.with_hover_absorbed(|state| super::apply_survivor_reflow(state, &connect));
 
         // Start-up (plan 44): the first commit waits for this output's wallpaper buffer, or for
         // the adoption timeout. An output connected later adopts at once, as before.
