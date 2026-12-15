@@ -4,7 +4,7 @@ All notable changes to Crucible Dev Env are recorded here, in the [Keep a Change
 
 CDE uses pre-1.0 semantic versioning: a breaking change to the config, `session.kdl` or the IPC protocol bumps the minor version; anything else bumps the patch.
 
-## Unreleased
+## 0.9.6 — 2026-12-15
 
 ### Added
 
