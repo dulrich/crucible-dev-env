@@ -36,11 +36,12 @@ pub use model::{
     AppTiling, Config, CursorConfig, DEFAULT_DIVIDER_COLOR, DEFAULT_HEADER_FONT,
     HEADER_DIVIDER_INSET_MAX, HEADER_DIVIDER_MAX, HEADER_SIZE_MAX, HEADER_SIZE_MIN, HeaderActive,
     HeaderConfig, HeaderMode, HeaderStart, IdleConfig, InputDeviceConfig, InputDeviceLayer,
-    KeyMapEntry, KeyMapTarget, KeyboardConfig, LauncherConfig, LiveOpen,
+    InputEntry, InputMethod, KeyMapEntry, KeyMapTarget, KeyboardConfig, LauncherConfig, LiveOpen,
     NIGHT_LIGHT_DEFAULT_KELVIN, NIGHT_LIGHT_IDENTITY_KELVIN, NIGHT_LIGHT_MIN_KELVIN, Named,
     NightLightConfig, OUTPUT_POSITION_MAX, OUTPUT_POSITION_MIN, OUTPUT_SCALE_MAX, OUTPUT_SCALE_MIN,
-    OUTPUT_SCALE_STEPS, PickerConfig, Rgb, SavedOpen, ScreenshotConfig, ScreenshotDestination,
-    TerminalConfig, TerminalTiling, TilingConfig, WorkspaceOpenConfig, clamp_ring, substitute_gap,
+    OUTPUT_SCALE_STEPS, OutputConfig, OutputInputs, PickerConfig, Rgb, SavedOpen, ScreenshotConfig,
+    ScreenshotDestination, TerminalConfig, TerminalTiling, TilingConfig, WorkspaceOpenConfig,
+    clamp_ring, substitute_gap,
 };
 pub use overlay::{
     FOOT_UNBOUND_ACTIONS, GHOSTTY_OVERLAY_DEFAULT_ARGS, N1_DARK, N1_LIGHT, N1_MED, OverlayConfig,

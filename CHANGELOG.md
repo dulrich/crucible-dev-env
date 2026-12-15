@@ -4,6 +4,12 @@ All notable changes to Crucible Dev Env are recorded here, in the [Keep a Change
 
 CDE uses pre-1.0 semantic versioning: a breaking change to the config, `session.kdl` or the IPC protocol bumps the minor version; anything else bumps the patch.
 
+## Unreleased
+
+### Added
+
+- A monitor input switch over DDC/CI: `output "<connector>" { inputs "dp" "hdmi1" method="lg" }` declares the cycle and the new `cycle-input <connector>` action (bindable, no default chord; `crucible msg exec cycle-input DP-5`) writes the next input in-process over `/dev/i2c-N`, without `ddcutil`. The host needs ddcutil's udev rule for access. `method` is `mccs` (default) or `lg`.
+
 ## 0.9.5 — 2026-12-12
 
 ### Security

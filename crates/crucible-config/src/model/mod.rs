@@ -134,13 +134,91 @@ pub const OUTPUT_POSITION_MIN: i32 = -65536;
 /// Highest accepted `output` position coordinate (logical pixels).
 pub const OUTPUT_POSITION_MAX: i32 = 65536;
 
+/// How a monitor's input is selected over DDC/CI (`inputs … method=`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InputMethod {
+    /// The standard MCCS input-source code (VCP 0x60, I2C source address 0x51). The default.
+    #[default]
+    Mccs,
+    /// LG's vendor input code (VCP 0xF4, I2C source address 0x50).
+    Lg,
+}
+
+impl InputMethod {
+    /// The config word (`mccs`, `lg`).
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Mccs => "mccs",
+            Self::Lg => "lg",
+        }
+    }
+
+    /// The VCP feature code the method writes.
+    #[must_use]
+    pub fn vcp(self) -> u8 {
+        match self {
+            Self::Mccs => 0x60,
+            Self::Lg => 0xF4,
+        }
+    }
+
+    /// The I2C source address byte that starts the DDC/CI packet.
+    #[must_use]
+    pub fn source_address(self) -> u8 {
+        match self {
+            Self::Mccs => 0x51,
+            Self::Lg => 0x50,
+        }
+    }
+
+    /// The code for a named input (`dp`, `dp2`, `hdmi1`, `hdmi2`, `usbc`), or `None` when the
+    /// name is unknown or the method has no such input (`dp2` with `lg`).
+    #[must_use]
+    pub fn named_code(self, name: &str) -> Option<u8> {
+        match (self, name) {
+            (Self::Mccs, "dp") => Some(0x0F),
+            (Self::Mccs, "dp2") => Some(0x10),
+            (Self::Mccs, "hdmi1") => Some(0x11),
+            (Self::Mccs, "hdmi2") => Some(0x12),
+            (Self::Mccs, "usbc") => Some(0x1B),
+            (Self::Lg, "dp") => Some(0xD0),
+            (Self::Lg, "hdmi1") => Some(0x90),
+            (Self::Lg, "hdmi2") => Some(0x91),
+            (Self::Lg, "usbc") => Some(0xD1),
+            _ => None,
+        }
+    }
+}
+
+/// One entry of an `inputs` cycle: the name as written and its resolved code byte.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputEntry {
+    /// The entry as written (`dp`, `hdmi1`, `144`).
+    pub name: String,
+    /// The resolved VCP value for the method.
+    pub code: u8,
+}
+
+/// An output's input cycle (`inputs "dp" "hdmi1" method="lg"`). At least two entries; the first is
+/// by convention the input CDE itself is driven from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputInputs {
+    /// How the input is written.
+    pub method: InputMethod,
+    /// The cycle, in order.
+    pub entries: Vec<InputEntry>,
+}
+
 /// One output's settings (`output "<connector>" { … }`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputConfig {
     /// The scale in 1/120 steps (120 = 1.0), quantized from the configured number.
     pub scale_120: u32,
     /// The desired top-left origin in logical pixels (`position x y`), if configured.
     pub position: Option<(i32, i32)>,
+    /// The monitor's input cycle (`inputs …`), if configured.
+    pub inputs: Option<OutputInputs>,
 }
 
 impl Default for OutputConfig {
@@ -148,6 +226,7 @@ impl Default for OutputConfig {
         Self {
             scale_120: OUTPUT_SCALE_STEPS,
             position: None,
+            inputs: None,
         }
     }
 }

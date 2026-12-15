@@ -304,6 +304,9 @@ impl<B: Backend + 'static> CrucibleState<B> {
         {
             info!("output blocks changed; clearing the live output overrides");
         }
+        // A changed or removed `inputs` cycle forgets its position (index 0).
+        self.input_cycles
+            .reset_changed(&self.config.outputs, &config.outputs);
         self.config = config;
         if delta.idle {
             self.idle.machine.reset();

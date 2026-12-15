@@ -229,6 +229,8 @@ pub struct CrucibleState<B: Backend + 'static> {
     pub idle: crate::idle::IdleRuntime,
     /// Night-light override and per-CRTC apply cache; see [`crate::night_light`].
     pub night_light: crate::night_light::NightLight,
+    /// Per-connector `cycle-input` position and in-flight flag; see [`crate::ddc`].
+    pub input_cycles: crate::ddc::InputCycles,
     /// The icon of the active pointer drag-and-drop grab, if any; composed at the pointer by
     /// [`crate::render::frame_elements`] and cleared when the drag ends.
     pub dnd_icon: Option<DndIcon>,
@@ -482,6 +484,7 @@ impl<B: Backend + 'static> CrucibleState<B> {
             idle_inhibit_state,
             idle: crate::idle::IdleRuntime::default(),
             night_light: crate::night_light::NightLight::default(),
+            input_cycles: crate::ddc::InputCycles::default(),
             dnd_icon: None,
             pending_keyboard_focus: PendingFocus::default(),
             greeter: None,

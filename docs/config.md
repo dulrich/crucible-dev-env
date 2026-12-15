@@ -466,14 +466,27 @@ Default binds: `Super+Print` runs `screenshot` (the whole focused output, withou
 output "DP-1" {
     position 0 0
     scale 1.4167
+    inputs "dp" "hdmi1" method="lg"
 }
 ```
 
-Per-output settings, keyed by the connector name (as in `DP-1`, `HDMI-A-1`). The block may repeat, once per connector; a second block for the same connector is a config error. The children `position` and `scale` are optional and each may appear once.
+Per-output settings, keyed by the connector name (as in `DP-1`, `HDMI-A-1`). The block may repeat, once per connector; a second block for the same connector is a config error. The children `position`, `scale` and `inputs` are optional and each may appear once.
 
 - `position` — `position <x> <y>`: exactly two integers, the output's top-left corner in logical pixels (the same space `scale` produces, as in sway and kanshi). Each coordinate must be within -65536 to 65536 inclusive; a wrong count, a non-integer or an out-of-range value is a config error, never clamped. Outputs with a `position` are placed first, in connector-name order, at their configured origin. Exception: when two connected outputs share a connector name (two GPUs), only the first gets the configured position (and any live override); the second joins the strip. One whose rectangle would overlap an already placed output falls back to the strip (a warning is logged). Every other output joins the strip: left to right in its existing order (a newly connected one last), starting at the right edge of the positioned outputs, at `y = 0`. With no `position` anywhere this is the plain left-to-right strip. A reconnecting (replugged) output returns to its configured slot whatever order the monitors connect in; positioned outputs never move when another output disconnects, while strip outputs close the gap. Changing a `position` and reloading the config re-places the outputs. Outputs need not touch, but the pointer only crosses between outputs that share an edge (touching with overlapping span); CDE logs a warning when a layout leaves an output unreachable.
 
 - `scale` — a number (a float such as `1.4167` or an integer such as `2`) from 0.5 to 4.0 inclusive; anything outside the range is a config error, never clamped. The value is quantized to the nearest 1/120 (the unit of Wayland fractional scale), so `1.4167` becomes 170/120. An `output` block without `scale` means 1.
+
+- `inputs` — `inputs <input>… [method="mccs"|"lg"]`: the monitor's input cycle for the [`cycle-input`](#action-grammar) action, a KVM-style switch over DDC/CI. At least two entries, each a name (`dp`, `dp2`, `hdmi1`, `hdmi2`, `usbc`) or a raw integer 0-255 written to the method's input code; an unknown name, an integer outside 0-255, a single entry, an unknown `method` or `dp2` with `lg` is a config error naming the entry, never clamped. The first entry is by convention the input CDE itself is driven from (the cycle position starts there at every CDE start and after a reload that changes `inputs`). CDE cannot read these monitors' current input (reads return a constant), so it tracks the position itself: a switch made with the monitor's own buttons is not noticed, and the position advances only when the write succeeds. `method` picks the code table (default `mccs`):
+
+  | Name | `mccs` (VCP 0x60, source 0x51) | `lg` (VCP 0xF4, source 0x50) |
+  | --- | --- | --- |
+  | `dp` | 0x0F (measured) | 0xD0 (measured) |
+  | `dp2` | 0x10 (unverified) | not available (config error) |
+  | `hdmi1` | 0x11 (unverified; measured not to hold on the LG 27US550) | 0x90 (measured) |
+  | `hdmi2` | 0x12 (unverified) | 0x91 (unverified) |
+  | `usbc` | 0x1B (unverified) | 0xD1 (unverified) |
+
+  "Measured" means checked on an LG 27US550 (see `docs/spikes/ddc-kvm/FINDINGS.md`): its standard `mccs` code cannot move it off DisplayPort (it reverts at once), so use `method="lg"` there; other monitors differ, and a raw integer reaches any code a table lacks. The write goes straight to the display's `/dev/i2c-N` node (no `ddcutil` at runtime), so the host needs ddcutil's `60-ddcutil-i2c.rules` (it grants `uaccess` on display i2c-dev nodes; the `ddcutil` package ships it). Without access the switch is logged as a warning naming that rule. The connector need not be a live CDE output.
 
 An output with no `output` block has scale 1. Every Wayland app grows with the scale, the terminal included, so retune its font size when you set one. X11 apps follow the largest scale among all configured `output` blocks (whether or not that connector is currently connected) unless `CDE_XWAYLAND_SCALE` is set, which overrides it; with no `output` blocks it is 1. XWayland's scale is fixed when XWayland starts, so a change to the largest scale reaches X11 apps after a CDE restart.
 
@@ -524,6 +537,7 @@ Each `bind "<chord>" "<action>"` replaces the default binding of that chord only
 | `delete-workspace` | (unbound by default) Delete the active workspace: end its windows, move its saved record to `deleted/` (beside the `workspaces/` store, `$XDG_STATE_HOME/cde/deleted/`; a later delete of the same name replaces the earlier file) and clear its slot pins. No final save; refused on the output's last workspace and while a restore is pending. Restore a deleted workspace by moving its file back into `workspaces/` |
 | `close-all-workspaces` | Save and close every open workspace, leaving one fresh workspace per output (unbound by default) |
 | `move-workspace-to-output <n>\|left\|right\|up\|down` | Send the active workspace to another output. `<n>` steps `n` outputs along the screen order (left to right by output position, wraparound); a direction sends it to the output beside this one on that side (no wrap, a no-op when there is none). Up and down are no-ops on the default side-by-side strip, and reach vertical neighbours once outputs are arranged with [`output` `position`](#output) |
+| `cycle-input <connector>` | Advance the [`inputs`](#output) cycle of the `output` block for `<connector>` and write the next input to the monitor over DDC/CI (no default chord; `crucible msg exec cycle-input DP-5` works). A connector with no `inputs`, or one whose previous switch is still being written, is refused (`err`). The reply `ok` means the press was accepted, not that the monitor switched: the write runs in the background and its failure is only logged |
 | `slot <n>` | Switch to the workspace pinned to slot `n` (0-9); a live one is opened and a saved one restored as [`workspace-open`](#workspace-open) says (default: a live one is jumped to, a saved one lands on the focused output), an unpinned slot opens the workspace picker, and the workspace chosen there is pinned to `n`; a slot pinned to a workspace that is neither live nor saved opens the picker in pin mode the same way, while other open failures do nothing |
 | `unpin-workspace` | (unbound by default) Clear every slot pin naming the active workspace (its `Super+<digit>` shortcuts); the workspace itself is untouched. No-op when it has none |
 | `pin-slot <n>` | Pin the active workspace to slot `n` (0-9); pins persist in `$XDG_STATE_HOME/cde/slots.kdl` |
@@ -606,7 +620,10 @@ cursor {
     theme "Adwaita"
     size (px)24
 }
-output "DP-1" { scale 1.4167 }
+output "DP-1" {
+    scale 1.4167
+    inputs "dp" "hdmi1" method="lg"
+}
 autostart "dbus-update-activation-environment --systemd WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE"
 binds {
     bind "Super+P" "open-picker"
